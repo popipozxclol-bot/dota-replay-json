@@ -1,0 +1,15 @@
+.venv/
+replays_cache/
+__pycache__/
+*.pyc
+*.pyo
+.android_build/
+.buildozer/
+bin/
+build/
+dist/
+*.spec
+release_assets/
+logs_*/
+*.tmp
+*.bak

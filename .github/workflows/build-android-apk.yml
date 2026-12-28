@@ -1,0 +1,56 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "main.py"
+      - "buildozer.spec"
+      - "dota_json/**"
+      - "android/**"
+      - ".github/workflows/build-android-apk.yml"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Buildozer system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git zip unzip curl lbzip2 xz-utils patch \
+            openjdk-17-jdk python3-pip autoconf libtool libltdl-dev \
+            pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev \
+            automake autopoint gettext lld
+
+      - name: Install Buildozer & Cython
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "setuptools>=68,<81" "buildozer>=1.5.0" "cython>=0.29.36,<3.1"
+
+      - name: Cache Buildozer global SDK/NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dotareplay_android_build/.buildozer
+            ~/.buildozer
+          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+
+      - name: Build Debug APK
+        run: |
+          chmod +x android/build_apk.sh
+          ./android/build_apk.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotareplay-android-apk
+          path: bin/*.apk

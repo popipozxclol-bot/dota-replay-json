@@ -1,0 +1,208 @@
+{
+  "cluster_region": {
+    "111": "US WEST",
+    "112": "US WEST",
+    "113": "US WEST",
+    "114": "US WEST",
+    "117": "US WEST",
+    "118": "US WEST",
+    "121": "US EAST",
+    "122": "US EAST",
+    "123": "US EAST",
+    "124": "US EAST",
+    "129": "US NORTH CENTRAL",
+    "131": "EUROPE",
+    "132": "EUROPE",
+    "133": "EUROPE",
+    "134": "EUROPE",
+    "135": "EUROPE",
+    "136": "EUROPE",
+    "137": "EUROPE",
+    "138": "EUROPE",
+    "141": "JAPAN",
+    "142": "JAPAN",
+    "143": "JAPAN",
+    "144": "JAPAN",
+    "145": "JAPAN",
+    "151": "SINGAPORE",
+    "152": "SINGAPORE",
+    "153": "SINGAPORE",
+    "154": "SINGAPORE",
+    "155": "SINGAPORE",
+    "156": "SINGAPORE",
+    "161": "DUBAI",
+    "162": "DUBAI",
+    "163": "DUBAI",
+    "171": "AUSTRALIA",
+    "172": "AUSTRALIA",
+    "181": "STOCKHOLM",
+    "182": "STOCKHOLM",
+    "183": "STOCKHOLM",
+    "184": "STOCKHOLM",
+    "185": "STOCKHOLM",
+    "186": "STOCKHOLM",
+    "187": "STOCKHOLM",
+    "188": "STOCKHOLM",
+    "189": "WARSAW",
+    "190": "WARSAW",
+    "191": "AUSTRIA",
+    "192": "AUSTRIA",
+    "193": "AUSTRIA",
+    "200": "BRAZIL",
+    "201": "BRAZIL",
+    "202": "BRAZIL",
+    "203": "BRAZIL",
+    "204": "BRAZIL",
+    "211": "SOUTHAFRICA",
+    "212": "SOUTHAFRICA",
+    "213": "SOUTHAFRICA",
+    "214": "SOUTHAFRICA",
+    "221": "PW TELECOM SHANGHAI",
+    "222": "PW TELECOM SHANGHAI",
+    "223": "PW TELECOM ZHEJIANG",
+    "224": "PW TELECOM SHANGHAI",
+    "225": "PW TELECOM GUANGDONG",
+    "227": "PW TELECOM WUHAN",
+    "231": "PW UNICOM",
+    "232": "PW UNICOM TIANJIN",
+    "235": "PW UNICOM",
+    "236": "PW UNICOM",
+    "241": "CHILE",
+    "242": "CHILE",
+    "251": "PERU",
+    "261": "INDIA",
+    "271": "EUROPE",
+    "272": "EUROPE",
+    "273": "EUROPE",
+    "274": "EUROPE",
+    "346": "ARGENTINA",
+    "347": "ARGENTINA",
+    "378": "EUROPE",
+    "381": "PERU",
+    "382": "PERU",
+    "404": "US SOUTH CENTRAL",
+    "405": "US SOUTH CENTRAL",
+    "406": "US SOUTH CENTRAL",
+    "407": "US SOUTH CENTRAL",
+    "410": "US EAST",
+    "412": "US EAST",
+    "423": "AUSTRALIA",
+    "436": "WARSAW",
+    "441": "EUROPE",
+    "442": "EUROPE",
+    "443": "EUROPE",
+    "444": "EUROPE",
+    "445": "EUROPE",
+    "447": "WARSAW"
+  },
+  "lobby_names": {
+    "0": "normal",
+    "1": "practice",
+    "2": "tournament",
+    "3": "tutorial",
+    "4": "coop_bots",
+    "5": "ranked_team_mm",
+    "6": "ranked_solo_mm",
+    "7": "ranked",
+    "8": "1v1_mid",
+    "9": "battle_cup",
+    "10": "local_bots",
+    "11": "spectator",
+    "12": "event",
+    "13": "gauntlet",
+    "14": "new_player",
+    "15": "featured"
+  },
+  "hero_facets": {
+    "17": [
+      "Shock Collar",
+      "Static Slide"
+    ],
+    "29": [
+      "Kraken Swell",
+      "Krill Eater"
+    ],
+    "30": [
+      "Headhunter",
+      "Voodoo Festeration",
+      "Cleft Death",
+      "Malpractice"
+    ],
+    "31": [
+      "Frostbound",
+      "Growing Cold",
+      "Evil Eye"
+    ],
+    "44": [
+      "Veiled One",
+      "Methodical",
+      "Sweet Release"
+    ],
+    "47": [
+      "Poison Burst",
+      "Caustic Bath"
+    ],
+    "59": [
+      "Bloodbath",
+      "Nothl Transfusion",
+      "Cauterize",
+      "Incendiary"
+    ],
+    "60": [
+      "Blinding Void",
+      "Night Reign",
+      "Voidbringer"
+    ],
+    "66": [
+      "Wolf Convert"
+    ],
+    "69": [
+      "Devil's Bargain"
+    ],
+    "75": [
+      "Irrepressible",
+      "Reverberating Silence",
+      "Synaptic Split",
+      "Suffer In Silence"
+    ],
+    "78": [
+      "Roll Out the Barrel",
+      "Drunken Master",
+      "Hungover"
+    ],
+    "80": [
+      "Bear with Me",
+      "Unbearable",
+      "Bear Necessities"
+    ],
+    "81": [
+      "Phantasmagoria"
+    ],
+    "82": [
+      "Pack Rat"
+    ],
+    "83": [
+      "Primeval Power",
+      "Sapling",
+      "treant_treant"
+    ],
+    "105": [
+      "Squee's Scope",
+      "Spleen's Secret Sauce",
+      "Spoon's Stash"
+    ],
+    "108": [
+      "Abyssal Horde"
+    ],
+    "111": [
+      "Clairvoyant Curse",
+      "Clairvoyant Cure"
+    ],
+    "112": [
+      "Essence of the Blueheart",
+      "Dragon Sight",
+      "Winterproof",
+      "Recursive"
+    ]
+  }
+}

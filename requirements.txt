@@ -1,0 +1,4 @@
+gem-dota>=0.15.0
+orjson>=3.10.0
+requests>=2.31.0
+zstandard>=0.25.0
