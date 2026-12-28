@@ -51,8 +51,8 @@ class DotaReplayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Dota 2 Replay → Detailed JSON")
-        self.root.geometry("900x830")
-        self.root.minsize(800, 740)
+        self.root.geometry("1000x870")
+        self.root.minsize(880, 760)
         self.root.configure(bg=_BG)
 
         self._cache_dir = get_default_cache_dir()
@@ -332,10 +332,10 @@ class DotaReplayApp:
         self.cache_label = tk.Label(cache_box, text="", font=("Segoe UI", 9), fg=_MUTED, bg=_BG)
         self.cache_label.pack(side="left", padx=(0, 8))
         self.update_dict_btn = self._make_button(
-            cache_box, "Обновить словарь фраз", self._on_update_dict, bg=_BTN_SEC
+            cache_box, "Обновить словари", self._on_update_dict, bg=_BTN_SEC
         )
         self.update_dict_btn.pack(side="left", padx=(0, 6))
-        self._make_button(cache_box, "Очистить кэш .dem", self._on_clear_cache, bg=_BTN_SEC).pack(
+        self._make_button(cache_box, "Очистить кэш", self._on_clear_cache, bg=_BTN_SEC).pack(
             side="left"
         )
 
@@ -412,20 +412,24 @@ class DotaReplayApp:
         fg: str = _FG,
         font: tuple[str, int, str] | tuple[str, int] = ("Segoe UI", 9),
         command: object = None,
+        wraplength: int = 0,
     ) -> tk.Checkbutton:
-        return tk.Checkbutton(
-            parent,
-            text=text,
-            variable=var,
-            command=command,
-            bg=_CARD,
-            fg=fg,
-            selectcolor=_INPUT_BG,
-            activebackground=_CARD,
-            activeforeground=fg,
-            font=font,
-            anchor="w",
-        )
+        kwargs: dict[str, object] = {
+            "text": text,
+            "variable": var,
+            "command": command,
+            "bg": _CARD,
+            "fg": fg,
+            "selectcolor": _INPUT_BG,
+            "activebackground": _CARD,
+            "activeforeground": fg,
+            "font": font,
+            "anchor": "w",
+            "justify": "left",
+        }
+        if wraplength > 0:
+            kwargs["wraplength"] = wraplength
+        return tk.Checkbutton(parent, **kwargs)  # type: ignore[arg-type]
 
     def _build_tab_main(self, parent: tk.Frame) -> None:
         presets = tk.Frame(parent, bg=_CARD)
@@ -465,7 +469,7 @@ class DotaReplayApp:
             (self.var_key_events, "Ключевые события: БКБ/смоки/байбеки/руны/стрики (~3–6 КБ)"),
         ]
         for idx, (var, label) in enumerate(mm_items):
-            self._make_check(mm_grid, label, var).grid(
+            self._make_check(mm_grid, label, var, wraplength=400).grid(
                 row=idx // 2, column=idx % 2, sticky="w", padx=(0, 14), pady=1
             )
         mm_grid.columnconfigure(0, weight=1)
@@ -479,6 +483,7 @@ class DotaReplayApp:
             fg="#7ee787",
             font=("Segoe UI", 9, "bold"),
             command=self._on_toggle_optimize,
+            wraplength=860,
         ).pack(fill="x", pady=(0, 8))
 
         combos = tk.Frame(parent, bg=_CARD)
@@ -516,6 +521,7 @@ class DotaReplayApp:
             fg="#79c0ff",
             font=("Segoe UI", 9, "bold"),
             command=self._on_toggle_adaptive_series,
+            wraplength=860,
         ).pack(fill="x", pady=(0, 6))
 
         grid = tk.Frame(parent, bg=_CARD)

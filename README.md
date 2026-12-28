@@ -1,93 +1,155 @@
 # Dota 2 Replay → Detailed JSON
 
+[🇷🇺 Русская версия (README.ru.md)](README.ru.md)
+
 [![Build Android APK](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml/badge.svg)](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml)
 [![Release v1.0](https://img.shields.io/github/v/release/popipozxclol-bot/dota-replay-json?label=Release)](https://github.com/popipozxclol-bot/dota-replay-json/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Инструмент для **Windows (`.exe` / Desktop GUI / CLI)** и **Android (`.apk`, Kivy / Buildozer)**: по **ID матча Dota 2**, ссылке OpenDota / Dotabuff / Stratz или локальному файлу `.dem` / `.dem.bz2` / `.dem.zst` скачивает реплей, разбирает Source 2 пакеты через `gem-dota`, рассчитывает боевую и экономическую аналитику и сохраняет компактный self-describing JSON (lossless `compact_v2`) для разбора ИИ или скриптами.
+Turn any **Dota 2 Match ID**, OpenDota / Dotabuff / Stratz URL, or local `.dem` / `.dem.bz2` / `.dem.zst` replay into a **compact, lossless, self-describing JSON (~150–220 KB)** built for **AI coaching (ChatGPT / Claude / Gemini)** and analytics scripts.
 
-## Готовые сборки (v1.0)
+Available for **Windows (`.exe`, Desktop Tkinter GUI & CLI)** and **Android (`.apk`, Kivy)**.
 
-Скачать готовые файлы можно на странице [Releases](https://github.com/popipozxclol-bot/dota-replay-json/releases/tag/v1.0):
-- **`DotaReplayJSON-v1.0-win64.exe`** — автономный бинарник для Windows (GUI + CLI, Python не требуется)
-- **`DotaReplayJSON-v1.0-android-arm64.apk`** — мобильное приложение под Android (`arm64-v8a`)
-- **`DotaReplayJSON-v1.0-source.zip`** — архив исходного кода
+---
 
-## Ключевые возможности
+## Why DotaReplayJSON?
 
-- **Lossless v2 сжатие (Variant B, включено по умолчанию в `Min-Max`)**:
-  - Обычный матч ужимается до **~150–220 КБ** без потери фактов (против ~2–4 МБ без оптимизации и ~1–2 МБ в сыром OpenDota API).
-  - Дельта-кодирование рядов (`dt`, `dnw`, `dhp`, `dmn`, `pg`), плоские 2D-координаты (`pg`, `mhp`, `mmn`), табличные кортежи событий (`pings`, `ab_pings`, `wards`, `runes`, `chat`, `cw`, `key_ev`, `k_log`, `buys`, `ab_bld`, `obs_w`, `key_it` и др.), таблица частых строк (`$0`, `$1`, ...) и самоописывающая легенда `_v2` в начале JSON.
-- **Строгий адаптивный шаг графиков (`1с` в драках и при угрозе ↔ `5с`/`6с`/`15с`/`60с` + RDP)**: сохраняет 1-секундную точность в ключевых эпизодах и убирает избыточные точки на спокойном фарме.
-- **Полная аналитика матча**:
-  - **Профиль и ранги**: чтение `CDOTA_PlayerResource` из `.dem` + попрофильный фоллбэк OpenDota `players/{account_id}`, тиры Dota+, пати, роли, пик-ордер, очереди и MVP/accolades.
-  - **Драки (`fights`)**: хронология убийств и байбеков внутри каждой драки (`kills`, `buybacks` с фильтрацией Aegis / Reincarnation), участие, урон, хил, золотой и XP-свинг.
-  - **Прегейм и обжективы**: `analysis.pregame` (стартовые закупки, смоки, варды, руны, стычки до горна), конверсия Рошанов, `analysis.smoke` со ссылками на `fight_index` без дублирования.
-  - **Вижн, вехи и события**: `vision_summary` (`ward_vision_impact` с точным временем деварда), `key_item_timings`, поминутные вехи (`lh_t_min`, `dn_t_min`, `xp_t_min`, `total_hero_damage_t_min`), типы урона и источники золота/XP, `key_events`, словарь фраз колеса чата `chat_wheel_dict` и обновление словарей из базы Valve (`--update-dict`).
+Raw Source 2 replays are ~40–100 MB, and standard JSON exports or OpenDota dumps often bloat to 1.5–4 MB — overflowing context windows or burning tokens on repeated keys, coordinates, and idle seconds.
 
-## 3 единых пресета (Desktop GUI, Mobile и CLI)
+Using adaptive sampling + lossless **`compact_v2`** encoding, DotaReplayJSON shrinks real matches while preserving fights, items, vision, ranks, deaths, economy, and player trajectories:
 
-1. **`Min-Max (стандарт)`** (`--minmax`, по умолчанию, ~150–220 КБ): адаптивные ряды + все аналитические блоки + Variant B lossless `compact_v2`.
-2. **`Максимум (всё)`** (`--max`): полные посекундные ряды `1с`, сырой `combat_log`, события видимости, таймлайны боёв и без сжатия ключей.
-3. **`Минимум (~140 КБ)`** (`--min` / `--ultra`): сверхлёгкий отчёт — `summary`, `match_profile`, компактные `fights`, `key_events`, `draft`, `disconnects`, ключевые тайминги, лайнинг, стадии и адаптивные ХП/мана без позиций, пингов и чата.
+| Benchmark (`9165565247`, 20:02 match) | Size |
+|---|---|
+| Raw `.dem` replay | `45,467,117 B` (`43.4 MB`) |
+| **`Min-Max` preset (`compact_v2`, default)** | **`160,085 B` (`156.3 KB`)** |
+| **`Min` preset (`--min`, ultra-light)** | **`104,044 B` (`101.6 KB`)** |
 
-## Запуск из исходников (Windows)
+👉 Inspect a real exported file directly in this repo: [`samples/9165565247.json`](samples/9165565247.json)
+
+---
+
+## Desktop GUI Preview
+
+![Dota 2 Replay to Detailed JSON Desktop GUI](docs/screenshots/desktop_gui.png)
+
+---
+
+## Download Ready-to-Run Builds (v1.0)
+
+Grab pre-built binaries on the [v1.0 Releases page](https://github.com/popipozxclol-bot/dota-replay-json/releases/tag/v1.0):
+- **`DotaReplayJSON-v1.0-win64.exe`** — Standalone Windows x64 executable (GUI + CLI, no Python required)
+- **`DotaReplayJSON-v1.0-android-arm64.apk`** — Android APK (`arm64-v8a`, Kivy UI + SAF picker + `Download/DotaReplayJSON`)
+- **`DotaReplayJSON-v1.0-source.zip`** — Clean v1.0 source code archive
+
+---
+
+## Use It for AI Match Coaching in 10 Seconds
+
+1. Enter any recent **Match ID** (or select a `.dem` file) and click **Download & Export JSON** (`Min-Max` default).
+2. Drop the generated `~150 KB` `.json` file into **ChatGPT / Claude / Gemini**.
+3. Paste a prompt like:
+   > *"You are a high-MMR Dota 2 coach. Read `_v2` to understand all keys/tuples in this replay JSON. Analyze my hero's laning phase (0–10 min), item timings vs enemy cores, observer ward impact/dewards (`vis_sum`), fight positioning & deaths (`fights`), and key mistakes that cost tempo."*
+
+---
+
+## Key Features
+
+- **Self-describing `compact_v2` (Variant B lossless compression):**
+  - Delta-encoded time series (`dt`, `dnw`, `dhp`, `dmn`, `pg`), flat 2D grids (`pg`, `mhp`, `mmn`), tabular event tuples, frequent-string table (`$0`, `$1`, ...), shortened schema aliases, and an embedded `_v2` legend documenting every tuple format at the top of the file.
+- **Context-aware Adaptive Sampling:**
+  - `1s` resolution during fights, low HP, or enemy threats ↔ `5s`/`6s`/`15s`/`60s` + Ramer–Douglas–Peucker (RDP) curve simplification during calm farming.
+- **Rich Match Analytics:**
+  - **Ranks & Profile (`prof`):** Parses `CDOTA_PlayerResource` directly from `.dem`, with per-profile OpenDota fallback (`players/{account_id}`), Dota+ hero tiers, parties, role queues, pick order, and MVP accolades.
+  - **Fights (`fights`):** Per-fight chronological `kills` & `buybacks` (filtering Aegis/Reincarnation false deaths), damage/heal dealt & taken, ability/item uses, and gold/XP swings.
+  - **Pregame & Objectives:** `analysis.pregame` (starting items, smokes, wards, opening runes), Roshan conversions, `analysis.smoke` linked by `fight_index` without duplicating fight payloads.
+  - **Vision, Milestones & Key Events:** `vision_summary` (`ward_vision_impact` with exact deward times), `key_item_timings`, minute farm/damage milestones (`lh_t_min`, `dn_t_min`, `xp_t_min`, `total_hero_damage_t_min`), damage types / gold & XP reasons, curated `key_events`, and live Valve dictionary updates (`--update-dict`).
+
+---
+
+## 3 Unified Presets (Desktop GUI, Mobile & CLI)
+
+1. **`Min-Max` (`--minmax`, default):** Adaptive series + all analytical sections + `compact_v2` lossless compression (~150–220 KB).
+2. **`Max` (`--max`):** Full `1s` arrays, raw `combat_log`, visibility logs, fight timelines, embedded protobuf & OpenDota data, no key compression.
+3. **`Min` (`--min` / `--ultra`):** Ultra-compact summary report (~100–150 KB) keeping `summary`, `match_profile`, compact `fights`, `key_events`, `draft`, `disconnects`, item timings, laning, phases, and adaptive HP/mana without coordinates, pings, or chat.
+
+---
+
+## Decode `compact_v2` in Python
+
+Need regular readable keys and expanded arrays for custom scripts? Use the standalone zero-dependency decoder in [`examples/decode_v2.py`](examples/decode_v2.py):
+
+```powershell
+python examples/decode_v2.py samples/9165565247.json
+```
+
+```python
+import json
+from pathlib import Path
+from examples.decode_v2 import decode_compact_v2
+
+data = decode_compact_v2(json.loads(Path("samples/9165565247.json").read_text(encoding="utf-8")))
+print(data["players"][0]["times"][:5], data["players"][0]["net_worth_t"][:5])
+```
+
+---
+
+## Run from Source (Windows)
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Открыть графический интерфейс (Tkinter)
+# Launch Desktop GUI (Tkinter)
 .\.venv\Scripts\python.exe app.py
 
-# Разобрать матч через CLI (пресет Min-Max)
+# Run CLI export (default Min-Max preset)
 .\.venv\Scripts\python.exe app.py 9165565247
 ```
 
-Или двойным кликом по [DotaReplayJSON.bat](DotaReplayJSON.bat).
+Or double-click [`DotaReplayJSON.bat`](DotaReplayJSON.bat).
 
-### Основные флаги CLI
+### Main CLI Flags
 
-- `--minmax` (по умолчанию), `--max`, `--min` (`--ultra`) — пресет экспорта
-- `--interval {1,5,10,30,60}` — фиксированный шаг графиков (отключает адаптивный шаг)
-- `--no-compact-v2`, `--no-adaptive-series`, `--no-grid`, `--no-delta-pos`, `--no-slim-fights`, `--no-compact-tuples`, `--no-dedup` — отключение отдельных этапов оптимизации
-- `--no-fight-kills`, `--no-minute-milestones`, `--no-player-breakdowns`, `--no-key-events`, `--no-match-profile`, `--no-ranks`, `--no-vision-summary` — отключение конкретных блоков (и парные флаги без `--no-` поверх `--min`)
-- `--compress {none,gzip,zstd}`, `--out <папка>`, `--pretty`, `--delete-dem`, `--update-dict`, `--gui`
+- `--minmax` (default), `--max`, `--min` (`--ultra`) — choose export preset
+- `--interval {1,5,10,30,60}` — fixed sampling interval (disables adaptive sampling)
+- `--no-compact-v2`, `--no-adaptive-series`, `--no-grid`, `--no-delta-pos`, `--no-slim-fights`, `--no-compact-tuples`, `--no-dedup` — disable individual optimization stages
+- `--no-fight-kills`, `--no-minute-milestones`, `--no-player-breakdowns`, `--no-key-events`, `--no-match-profile`, `--no-ranks`, `--no-vision-summary` — toggle specific analytical blocks (paired positive flags work on `--min`)
+- `--compress {none,gzip,zstd}`, `--out <dir>`, `--pretty`, `--delete-dem`, `--update-dict`, `--gui`
 
-### Сборка `.exe` (Windows)
+### Build Windows `.exe`
 
 ```powershell
-.\build_exe.ps1
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-Готовый бинарник появится в `dist\DotaReplayJSON.exe`. Кэш реплеев и обновляемые словари для автономного `.exe` хранятся в `%LOCALAPPDATA%\DotaReplayJSON`.
+Outputs `dist\DotaReplayJSON.exe`. Frozen builds persist replay cache and dictionary updates under `%LOCALAPPDATA%\DotaReplayJSON`.
 
-## Android-версия (Kivy / Buildozer APK)
+---
 
-Мобильный клиент ([dota_json/mobile_gui.py](dota_json/mobile_gui.py), точка входа [main.py](main.py)) использует pure-Python совместимый слой ([dota_json/mobile_compat.py](dota_json/mobile_compat.py)): встроенный Snappy-декомпрессор, фоллбэк `orjson → json`, опциональный рецепт Zstandard, SAF Document Picker и публикацию JSON в `Download/DotaReplayJSON` через MediaStore.
+## Android Build (Kivy / Buildozer)
 
-### Сборка APK
-- **GitHub Actions:** workflow [build-android-apk.yml](.github/workflows/build-android-apk.yml) автоматически собирает debug APK под `arm64-v8a` и сохраняет его в Artifacts.
-- **Локально на Windows через WSL2 + Ubuntu:** запустите [android/BuildAPK_WSL.bat](android/BuildAPK_WSL.bat).
-- **Под Linux / WSL:**
-  ```bash
-  chmod +x android/build_apk.sh
-  ./android/build_apk.sh
-  ```
+The mobile UI ([`dota_json/mobile_gui.py`](dota_json/mobile_gui.py), entry point [`main.py`](main.py)) uses [`dota_json/mobile_compat.py`](dota_json/mobile_compat.py) with a pure-Python Snappy block decompressor, `orjson → json` fallback, optional Zstandard recipe, SAF document picker, and MediaStore `Download/DotaReplayJSON` export.
 
-## Структура проекта
+- **GitHub Actions:** [`.github/workflows/build-android-apk.yml`](.github/workflows/build-android-apk.yml) builds `arm64-v8a` debug APKs cleanly.
+- **Windows via WSL2 + Ubuntu:** run [`android/BuildAPK_WSL.bat`](android/BuildAPK_WSL.bat).
+- **Linux / WSL:** `./android/build_apk.sh`
 
-- [app.py](app.py) — единая точка входа CLI / Desktop GUI
-- [main.py](main.py) — точка входа Android Kivy-приложения
-- [dota_json/parser_engine.py](dota_json/parser_engine.py) — Source 2 парсинг (`gem-dota`) и сборка JSON
-- [dota_json/analytics.py](dota_json/analytics.py) — аналитика боёв, вижна, прегейма, профилей и событий
-- [dota_json/adaptive.py](dota_json/adaptive.py) — адаптивное сэмплирование и RDP/контекстная фильтрация
-- [dota_json/slimmer.py](dota_json/slimmer.py) & [dota_json/compact_v2.py](dota_json/compact_v2.py) — табличное и Variant B lossless сжатие
-- [dota_json/fetcher.py](dota_json/fetcher.py) — скачивание реплеев Valve CDN и запрос рангов OpenDota
-- [dota_json/dict_updater.py](dota_json/dict_updater.py) — обновление словарей фраз и способностей из Valve/OpenDota
-- [dota_json/presets.py](dota_json/presets.py) — единые пресеты `Min-Max`, `Максимум`, `Минимум`
-- [dota_json/gui.py](dota_json/gui.py) & [dota_json/mobile_gui.py](dota_json/mobile_gui.py) — десктопный и мобильный интерфейсы
+---
 
-## Лицензия
+## Project Layout
+
+- [`app.py`](app.py) — Unified CLI / Desktop GUI entry point
+- [`main.py`](main.py) — Android Kivy entry point
+- [`dota_json/parser_engine.py`](dota_json/parser_engine.py) — Source 2 demo parsing (`gem-dota`) & JSON builder
+- [`dota_json/analytics.py`](dota_json/analytics.py) — Fights, vision, pregame, player profiles & key events analytics
+- [`dota_json/adaptive.py`](dota_json/adaptive.py) — Adaptive time-series sampling, RDP & combat-log filtering
+- [`dota_json/slimmer.py`](dota_json/slimmer.py) & [`dota_json/compact_v2.py`](dota_json/compact_v2.py) — Tuple & Variant B `compact_v2` lossless compression
+- [`dota_json/fetcher.py`](dota_json/fetcher.py) — Valve CDN replay downloader & OpenDota profile rank fetcher
+- [`dota_json/dict_updater.py`](dota_json/dict_updater.py) — Valve / OpenDota chat-wheel & ability dictionary updater
+- [`dota_json/presets.py`](dota_json/presets.py) — Unified `Min-Max`, `Max`, `Min` presets
+- [`examples/decode_v2.py`](examples/decode_v2.py) — Standalone zero-dependency `compact_v2` decoder
+- [`samples/9165565247.json`](samples/9165565247.json) — Real match sample exported with `Min-Max` (`156.3 KB`)
+
+## License
 
 [MIT](LICENSE)
