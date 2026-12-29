@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -49,11 +52,38 @@ def _ssl_context() -> ssl.SSLContext | None:
         return None
 
 
+def _request_headers() -> dict[str, str]:
+    from dota_json import __version__
+
+    return {
+        "User-Agent": f"DotaReplayJSON/{__version__}",
+        "Accept": "application/json, text/plain, */*",
+    }
+
+
 def _fetch_text(url: str, timeout: int = 25) -> str:
-    req = urllib.request.Request(url, headers=_HEADERS)
     ctx = _ssl_context()
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    headers = _request_headers()
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.read().decode("utf-8-sig", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (429, 502, 503, 504) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _fetch_json(url: str, timeout: int = 25) -> Any:
@@ -70,7 +100,7 @@ def _resolve_token(val: str, loc: dict[str, str]) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)
@@ -253,7 +283,7 @@ def update_dictionaries(
 
     # 1. Update chat_wheel.json
     cw_path = target_dir / "chat_wheel.json"
-    cw_read = cw_path if cw_path.exists() else (target_dir if data_dir else resolve_data_file("chat_wheel.json"))
+    cw_read = cw_path if cw_path.exists() else resolve_data_file("chat_wheel.json")
     existing_cw: dict[str, str] = {}
     if cw_read.exists():
         try:
@@ -305,7 +335,7 @@ def update_dictionaries(
 
     # 2. Update hero_chat_wheel.json
     hcw_path = target_dir / "hero_chat_wheel.json"
-    hcw_read = hcw_path if hcw_path.exists() else (target_dir if data_dir else resolve_data_file("hero_chat_wheel.json"))
+    hcw_read = hcw_path if hcw_path.exists() else resolve_data_file("hero_chat_wheel.json")
     existing_hcw: dict[str, dict[str, str]] = {}
     if hcw_read.exists():
         try:
@@ -324,7 +354,7 @@ def update_dictionaries(
 
     # 3. Update ability_ids.json
     ab_path = target_dir / "ability_ids.json"
-    ab_read = ab_path if ab_path.exists() else (target_dir if data_dir else resolve_data_file("ability_ids.json"))
+    ab_read = ab_path if ab_path.exists() else resolve_data_file("ability_ids.json")
     existing_ab: dict[str, str] = {}
     if ab_read.exists():
         try:

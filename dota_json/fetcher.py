@@ -5,8 +5,10 @@ from __future__ import annotations
 import bz2
 import io
 import json
+import os
 import re
 import shutil
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,12 +24,15 @@ try:
 except ImportError:  # Android / minimal pure-Python environments without C zstandard
     zstandard = None  # type: ignore[assignment]
 
+from dota_json import __version__
 from dota_json.mobile_compat import get_default_downloads_dir
 
 OPENDOTA_API_BASE = "https://api.opendota.com/api"
 DEFAULT_DOWNLOADS_DIR = get_default_downloads_dir()
+_USER_AGENT = f"DotaReplayJSON/{__version__}"
 _STEAM64_OFFSET = 76561197960265728
 _OPENDOTA_ANONYMOUS_ACCOUNT_IDS = frozenset({0, 4294967295})
+_TL_ODOTA = threading.local()
 
 _BZIP2_MAGIC = b"BZh"
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -169,6 +174,39 @@ def _build_valve_cdn_url(match_id: int, cluster: int, replay_salt: int) -> str:
     return f"http://replay{cluster}.valve.net/570/{match_id}_{replay_salt}.dem.bz2"
 
 
+def prune_replay_cache(cache_dir: Path, *, max_bytes: int = 2 * 1024 * 1024 * 1024) -> None:
+    """Remove stale temp/part files (>1h) and evict oldest ``.dem`` files if cache exceeds ``max_bytes``."""
+    if not cache_dir.exists():
+        return
+    now = time.time()
+    dem_files: list[tuple[float, int, Path]] = []
+    total = 0
+    for item in cache_dir.iterdir():
+        if not item.is_file():
+            continue
+        name = item.name.lower()
+        try:
+            st = item.stat()
+        except OSError:
+            continue
+        if name.endswith((".tmp", ".part")) and (now - st.st_mtime) > 3600:
+            item.unlink(missing_ok=True)
+            continue
+        if name.endswith(".dem"):
+            total += st.st_size
+            dem_files.append((st.st_mtime, st.st_size, item))
+    if max_bytes > 0 and total > max_bytes:
+        dem_files.sort(key=lambda r: r[0])
+        for _mtime, sz, fpath in dem_files:
+            if total <= max_bytes:
+                break
+            try:
+                fpath.unlink(missing_ok=True)
+                total -= sz
+            except OSError:
+                pass
+
+
 def fetch_match_and_replay_url(
     match_id: int,
     *,
@@ -182,7 +220,7 @@ def fetch_match_and_replay_url(
     a parse request to ``POST /api/request/{match_id}`` and polls until ready.
     """
     with requests.Session() as session:
-        session.headers.update({"User-Agent": "DotaReplayJSON/1.0"})
+        session.headers.update({"User-Agent": _USER_AGENT})
 
         match_url = f"{OPENDOTA_API_BASE}/matches/{match_id}"
         if on_progress:
@@ -282,7 +320,7 @@ def decompress_archive_to_file(
 
         if magic == _S2_DEMO_MAGIC:
             if archive_path.resolve() != dest_dem_path.resolve():
-                tmp_copy = dest_dem_path.with_suffix(".dem.tmp")
+                tmp_copy = dest_dem_path.with_name(f".{dest_dem_path.name}.{os.getpid()}.tmp")
                 try:
                     with tmp_copy.open("wb") as dst:
                         shutil.copyfileobj(src, dst, length=1024 * 1024)
@@ -293,7 +331,7 @@ def decompress_archive_to_file(
             return dest_dem_path
 
         total_size = archive_path.stat().st_size
-        tmp_path = dest_dem_path.with_suffix(".dem.tmp")
+        tmp_path = dest_dem_path.with_name(f".{dest_dem_path.name}.{os.getpid()}.tmp")
 
         if magic.startswith(_BZIP2_MAGIC):
             if on_progress:
@@ -369,78 +407,111 @@ def download_replay(
 ) -> Path:
     """Download and decompress a replay into ``cache_dir/<match_id>.dem``."""
     cache_dir.mkdir(parents=True, exist_ok=True)
+    prune_replay_cache(cache_dir)
     dem_path = cache_dir / f"{match_id}.dem"
     if dem_path.exists() and dem_path.stat().st_size > 0:
+        magic_ok = False
         try:
             with dem_path.open("rb") as fh:
-                if fh.read(8) == _S2_DEMO_MAGIC:
-                    if on_progress:
-                        on_progress("download", 1.0, f"Используется кэшированный реплей: {dem_path.name}")
-                    return dem_path
+                magic_ok = fh.read(8) == _S2_DEMO_MAGIC
         except OSError:
-            pass
-        dem_path.unlink(missing_ok=True)
+            magic_ok = False
+        else:
+            if magic_ok:
+                if on_progress:
+                    on_progress("download", 1.0, f"Используется кэшированный реплей: {dem_path.name}")
+                return dem_path
+            dem_path.unlink(missing_ok=True)
 
-    archive_path = cache_dir / f"{match_id}.dem.bz2.part"
+    candidate_urls = [replay_url]
+    if replay_url.lower().endswith(".dem.bz2"):
+        candidate_urls.append(replay_url[:-4] + ".zst")
+    elif replay_url.lower().endswith(".dem.zst"):
+        candidate_urls.append(replay_url[:-4] + ".bz2")
+
+    archive_path = cache_dir / f".{match_id}.{os.getpid()}.archive.part"
     if on_progress:
         on_progress("download", 0.0, f"Скачивание реплея: {replay_url}")
 
-    for attempt in range(2):
-        try:
-            with requests.get(
-                replay_url,
-                headers={"User-Agent": "DotaReplayJSON/1.0"},
-                stream=True,
-                timeout=(15, 60),
-            ) as resp:
-                if resp.status_code == 404:
-                    raise ReplayFetchError(
-                        f"Сервер Valve вернул 404 для матча {match_id}. "
-                        "Valve хранит файлы реплеев около 14 дней после матча."
-                    )
-                resp.raise_for_status()
+    downloaded_ok = False
+    last_exc: Exception | None = None
+    for url_cand in candidate_urls:
+        archive_path.unlink(missing_ok=True)
+        if url_cand != replay_url and on_progress:
+            on_progress("download", 0.0, f"Повтор через альтернативный формат: {url_cand}")
+        for attempt in range(3):
+            _check_cancel(is_cancelled)
+            existing_bytes = archive_path.stat().st_size if archive_path.exists() else 0
+            headers = {"User-Agent": _USER_AGENT}
+            if existing_bytes > 0:
+                headers["Range"] = f"bytes={existing_bytes}-"
+            try:
+                with requests.get(
+                    url_cand,
+                    headers=headers,
+                    stream=True,
+                    timeout=(15, 60),
+                ) as resp:
+                    if resp.status_code == 404:
+                        last_exc = ReplayFetchError(
+                            f"Сервер Valve вернул 404 для матча {match_id}. "
+                            "Valve хранит файлы реплеев около 14 дней после матча."
+                        )
+                        archive_path.unlink(missing_ok=True)
+                        break  # try next candidate URL extension
+                    if resp.status_code == 416:
+                        archive_path.unlink(missing_ok=True)
+                        continue
+                    resp.raise_for_status()
 
-                total_bytes = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                t0 = time.monotonic()
-                with archive_path.open("wb") as out:
-                    for chunk in resp.iter_content(chunk_size=256 * 1024):
-                        _check_cancel(is_cancelled)
-                        if not chunk:
-                            continue
-                        out.write(chunk)
-                        downloaded += len(chunk)
-                        if on_progress:
-                            elapsed = max(0.001, time.monotonic() - t0)
-                            speed_mb = (downloaded / (1024 * 1024)) / elapsed
-                            if total_bytes > 0:
-                                pct = min(1.0, downloaded / total_bytes)
-                                msg = (
-                                    f"Скачивание: {downloaded / (1024 * 1024):.1f} / "
-                                    f"{total_bytes / (1024 * 1024):.1f} МБ ({speed_mb:.1f} МБ/с)"
-                                )
-                            else:
-                                pct = None
-                                msg = f"Скачивание: {downloaded / (1024 * 1024):.1f} МБ ({speed_mb:.1f} МБ/с)"
-                            on_progress("download", pct, msg)
-                if total_bytes > 0 and downloaded != total_bytes:
-                    raise ReplayFetchError(
-                        f"Реплей {match_id} скачан не полностью ({downloaded} из {total_bytes} байт)."
-                    )
+                    resuming = resp.status_code == 206 and existing_bytes > 0
+                    mode = "ab" if resuming else "wb"
+                    downloaded = existing_bytes if resuming else 0
+                    cl_val = int(resp.headers.get("Content-Length") or 0)
+                    total_bytes = (existing_bytes + cl_val) if (resuming and cl_val > 0) else cl_val
+                    t0 = time.monotonic()
+                    with archive_path.open(mode) as out:
+                        for chunk in resp.iter_content(chunk_size=256 * 1024):
+                            _check_cancel(is_cancelled)
+                            if not chunk:
+                                continue
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            if on_progress:
+                                elapsed = max(0.001, time.monotonic() - t0)
+                                speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                                if total_bytes > 0:
+                                    pct = min(1.0, downloaded / total_bytes)
+                                    msg = (
+                                        f"Скачивание: {downloaded / (1024 * 1024):.1f} / "
+                                        f"{total_bytes / (1024 * 1024):.1f} МБ ({speed_mb:.1f} МБ/с)"
+                                    )
+                                else:
+                                    pct = None
+                                    msg = f"Скачивание: {downloaded / (1024 * 1024):.1f} МБ ({speed_mb:.1f} МБ/с)"
+                                on_progress("download", pct, msg)
+                    if total_bytes > 0 and downloaded != total_bytes:
+                        raise ReplayFetchError(
+                            f"Реплей {match_id} скачан не полностью ({downloaded} из {total_bytes} байт)."
+                        )
+                downloaded_ok = True
+                break
+            except CancelledError:
+                archive_path.unlink(missing_ok=True)
+                raise
+            except (requests.RequestException, ReplayFetchError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    _sleep_cancellable(1.5 * (attempt + 1), is_cancelled)
+                    continue
+        if downloaded_ok:
             break
-        except CancelledError:
-            archive_path.unlink(missing_ok=True)
-            raise
-        except (requests.RequestException, ReplayFetchError) as exc:
-            archive_path.unlink(missing_ok=True)
-            if isinstance(exc, ReplayFetchError) and "404" in str(exc):
-                raise
-            if attempt == 0:
-                _sleep_cancellable(1.5, is_cancelled)
-                continue
-            if isinstance(exc, ReplayFetchError):
-                raise
-            raise ReplayFetchError(f"Не удалось скачать реплей {match_id}: {exc}") from exc
+
+    if not downloaded_ok:
+        archive_path.unlink(missing_ok=True)
+        if isinstance(last_exc, ReplayFetchError):
+            raise last_exc
+        raise ReplayFetchError(f"Не удалось скачать реплей {match_id}: {last_exc}") from last_exc
 
     try:
         decompress_archive_to_file(
@@ -473,23 +544,35 @@ def resolve_replay_source(
         opendota_match: dict[str, Any] | None = None
         replay_url: str | None = None
 
+        cached_valid = False
         if cached_dem.exists() and cached_dem.stat().st_size > 0:
+            try:
+                with cached_dem.open("rb") as fh:
+                    cached_valid = fh.read(8) == _S2_DEMO_MAGIC
+            except OSError:
+                cached_valid = False
+            else:
+                if not cached_valid:
+                    cached_dem.unlink(missing_ok=True)
+
+        if cached_valid:
             if on_progress:
                 on_progress("fetch_meta", 1.0, f"Найден кэш реплея: {cached_dem.name}")
             if fetch_opendota_meta:
                 try:
-                    session = requests.Session()
-                    resp = _request_with_retry(
-                        session,
-                        "GET",
-                        f"{OPENDOTA_API_BASE}/matches/{match_id}",
-                        timeout=3 if fast_meta_only else 20,
-                        max_retries=1 if fast_meta_only else 2,
-                        is_cancelled=is_cancelled,
-                    )
-                    if resp.status_code == 200 and resp.content:
-                        opendota_match = resp.json()
-                        replay_url = opendota_match.get("replay_url")
+                    with requests.Session() as session:
+                        session.headers.update({"User-Agent": _USER_AGENT})
+                        resp = _request_with_retry(
+                            session,
+                            "GET",
+                            f"{OPENDOTA_API_BASE}/matches/{match_id}",
+                            timeout=4 if fast_meta_only else 20,
+                            max_retries=1 if fast_meta_only else 2,
+                            is_cancelled=is_cancelled,
+                        )
+                        if resp.status_code == 200 and resp.content:
+                            opendota_match = resp.json()
+                            replay_url = opendota_match.get("replay_url")
                 except CancelledError:
                     raise
                 except Exception:
@@ -527,7 +610,9 @@ def resolve_replay_source(
         magic = f.read(8)
 
     if magic == _S2_DEMO_MAGIC:
-        return ReplaySource(dem_path=local_path, match_id=None, downloaded=False)
+        stem_id = local_path.stem.strip()
+        local_mid = int(stem_id) if stem_id.isdigit() else None
+        return ReplaySource(dem_path=local_path, match_id=local_mid, downloaded=False)
 
     if magic.startswith(_BZIP2_MAGIC) or magic.startswith(_ZSTD_MAGIC):
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -570,10 +655,19 @@ class _OpenDotaRankStatusError(requests.RequestException):
         self.status_code_tag = status_code_tag
 
 
+def _get_opendota_thread_session() -> requests.Session:
+    sess = getattr(_TL_ODOTA, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": _USER_AGENT})
+        _TL_ODOTA.session = sess
+    return sess
+
+
 def _query_opendota_player_profile(
     account_id: int,
     *,
-    timeout_s: float = 5.0,
+    timeout_s: float | tuple[float, float] = (4.0, 8.0),
 ) -> dict[str, int]:
     """Fetch ``rank_tier`` and ``leaderboard_rank`` for one player profile from OpenDota.
 
@@ -581,39 +675,38 @@ def _query_opendota_player_profile(
     HTTP 429 / 5xx / network errors so callers never negative-cache failed lookups.
     """
     url = f"{OPENDOTA_API_BASE}/players/{account_id}"
-    with requests.Session() as sess:
-        sess.headers.update({"User-Agent": "DotaReplayJSON/1.0"})
-        for attempt in range(3):
-            resp = sess.get(url, timeout=timeout_s)
-            if resp.status_code == 429:
-                if attempt < 2:
-                    wait_s = _retry_delay_from_response(resp, 1.5 * (attempt + 1))
-                    time.sleep(wait_s)
-                    continue
-                raise _OpenDotaRankStatusError("opendota_rate_limited", "HTTP 429")
-            if resp.status_code == 404:
-                return {}
-            if resp.status_code >= 500 or resp.status_code >= 400:
-                if attempt == 0 and resp.status_code >= 500:
-                    time.sleep(1.0)
-                    continue
-                raise _OpenDotaRankStatusError("opendota_error", f"HTTP {resp.status_code}")
-            if not resp.content:
-                return {}
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise _OpenDotaRankStatusError("opendota_error", "invalid json") from exc
-            if not isinstance(data, dict):
-                return {}
-            rt = data.get("rank_tier")
-            lb = data.get("leaderboard_rank")
-            out: dict[str, int] = {}
-            if isinstance(rt, (int, float)) and rt > 0:
-                out["rank_tier"] = int(round(rt))
-            if isinstance(lb, (int, float)) and lb > 0:
-                out["leaderboard_rank"] = int(round(lb))
-            return out
+    sess = _get_opendota_thread_session()
+    for attempt in range(3):
+        resp = sess.get(url, timeout=timeout_s)
+        if resp.status_code == 429:
+            if attempt < 2:
+                wait_s = _retry_delay_from_response(resp, 1.5 * (attempt + 1))
+                time.sleep(min(wait_s, 10.0))
+                continue
+            raise _OpenDotaRankStatusError("opendota_rate_limited", "HTTP 429")
+        if resp.status_code == 404:
+            return {}
+        if resp.status_code >= 500 or resp.status_code >= 400:
+            if attempt == 0 and resp.status_code >= 500:
+                time.sleep(1.0)
+                continue
+            raise _OpenDotaRankStatusError("opendota_error", f"HTTP {resp.status_code}")
+        if not resp.content:
+            return {}
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise _OpenDotaRankStatusError("opendota_error", "invalid json") from exc
+        if not isinstance(data, dict):
+            return {}
+        rt = data.get("rank_tier")
+        lb = data.get("leaderboard_rank")
+        out: dict[str, int] = {}
+        if isinstance(rt, (int, float)) and rt > 0:
+            out["rank_tier"] = int(round(rt))
+        if isinstance(lb, (int, float)) and lb > 0:
+            out["leaderboard_rank"] = int(round(lb))
+        return out
     raise _OpenDotaRankStatusError("opendota_error", "exhausted retries")
 
 
@@ -631,7 +724,7 @@ def fetch_opendota_player_ranks(
     cache_dir: Path | None = None,
     cache_ttl_s: int = 6 * 3600,
     unranked_cache_ttl_s: int = 15 * 60,
-    timeout_s: float = 5.0,
+    timeout_s: float | tuple[float, float] = (4.0, 8.0),
     on_progress: ProgressCallback | None = None,
     is_cancelled: CancelCheck | None = None,
 ) -> tuple[dict[int, dict[str, int]], str]:
@@ -739,59 +832,71 @@ def fetch_opendota_player_ranks(
                     f"OpenDota недоступна ({type(exc).__name__}) — ранги профилей пропущены.",
                 )
 
-        if probe_ok and len(to_fetch) > 1:
-            rest = to_fetch[1:]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = {
-                    pool.submit(_query_opendota_player_profile, aid, timeout_s=timeout_s): aid
-                    for aid in rest
-                }
-                for fut in as_completed(futures):
-                    _check_cancel(is_cancelled)
-                    aid = futures[fut]
-                    try:
-                        state, res = _unpack_profile_result(fut.result())
-                    except _OpenDotaRankStatusError as exc:
-                        if exc.status_code_tag == "opendota_rate_limited":
+        try:
+            if probe_ok and len(to_fetch) > 1:
+                rest = to_fetch[1:]
+                pool = ThreadPoolExecutor(max_workers=2)
+                futures: dict[Any, int] = {}
+                try:
+                    for idx_r, aid in enumerate(rest):
+                        _check_cancel(is_cancelled)
+                        if idx_r > 0:
+                            _sleep_cancellable(0.2, is_cancelled)
+                        futures[pool.submit(_query_opendota_player_profile, aid, timeout_s=timeout_s)] = aid
+                    for fut in as_completed(futures):
+                        _check_cancel(is_cancelled)
+                        aid = futures[fut]
+                        try:
+                            state, res = _unpack_profile_result(fut.result())
+                        except _OpenDotaRankStatusError as exc:
+                            if exc.status_code_tag == "opendota_rate_limited":
+                                rate_limited = True
+                            fail_count += 1
+                            continue
+                        except requests.RequestException:
+                            fail_count += 1
+                            continue
+                        if state == "ok":
+                            ok_count += 1
+                            ranks_by_aid[aid] = res
+                            cache_data[str(aid)] = {
+                                "rank_tier": res.get("rank_tier", 0),
+                                "leaderboard_rank": res.get("leaderboard_rank", 0),
+                                "ts": now,
+                            }
+                            cache_dirty = True
+                        elif state == "rate_limited":
                             rate_limited = True
-                        fail_count += 1
-                        continue
-                    except requests.RequestException:
-                        fail_count += 1
-                        continue
-                    if state == "ok":
-                        ok_count += 1
-                        ranks_by_aid[aid] = res
-                        cache_data[str(aid)] = {
-                            "rank_tier": res.get("rank_tier", 0),
-                            "leaderboard_rank": res.get("leaderboard_rank", 0),
-                            "ts": now,
-                        }
-                        cache_dirty = True
-                    elif state == "rate_limited":
-                        rate_limited = True
-                        fail_count += 1
-                    else:
-                        fail_count += 1
-            if fail_count == 0 and not rate_limited:
-                status = f"fetched:{len(to_fetch)}"
-            else:
-                status = f"fetched:{ok_count}/{len(to_fetch)}"
-                if rate_limited:
-                    status += ";rate_limited"
-                elif fail_count:
-                    status += f";failed={fail_count}"
-        elif probe_ok:
-            status = "fetched:1"
-
-        if cache_path and cache_dirty:
-            tmp_cache = cache_path.with_suffix(".json.tmp")
-            try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_cache.write_text(json.dumps(cache_data, ensure_ascii=False), encoding="utf-8")
-                tmp_cache.replace(cache_path)
-            except Exception:
-                tmp_cache.unlink(missing_ok=True)
+                            fail_count += 1
+                        else:
+                            fail_count += 1
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                if fail_count == 0 and not rate_limited:
+                    status = f"fetched:{len(to_fetch)}"
+                else:
+                    status = f"fetched:{ok_count}/{len(to_fetch)}"
+                    if rate_limited:
+                        status += ";rate_limited"
+                    elif fail_count:
+                        status += f";failed={fail_count}"
+            elif probe_ok:
+                status = "fetched:1"
+        finally:
+            if cache_path and cache_dirty:
+                # Prune stale unranked cache entries (> 7 days) to prevent unbounded file growth
+                cleaned_cache = {
+                    k: v
+                    for k, v in cache_data.items()
+                    if isinstance(v, dict) and (now - float(v.get("ts") or 0)) < 7 * 86400
+                }
+                tmp_cache = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_cache.write_text(json.dumps(cleaned_cache, ensure_ascii=False), encoding="utf-8")
+                    tmp_cache.replace(cache_path)
+                except Exception:
+                    tmp_cache.unlink(missing_ok=True)
 
     ranks_by_pid: dict[int, dict[str, int]] = {}
     for pid, aid in valid_pids.items():

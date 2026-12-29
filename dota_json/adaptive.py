@@ -29,7 +29,7 @@ _ALWAYS_KEEP_LOG_TYPES = frozenset(
     }
 )
 
-_OBJECTIVE_TOKENS = ("tower", "rax", "fort", "roshan", "tormentor", "courier", "ward", "observer", "sentry")
+_OBJECTIVE_TOKENS = ("tower", "rax", "fort", "roshan", "tormentor", "miniboss", "shrine", "banner", "courier", "ward", "observer", "sentry")
 _CREEP_TOKENS = ("creep_", "neutral_", "dota_creep_", "badguys_", "goodguys_")
 _ROUTINE_MODIFIER_PREFIXES = (
     "modifier_fountain_",
@@ -216,6 +216,31 @@ def _is_creep_target(name: str) -> bool:
     return any(tok in low for tok in _CREEP_TOKENS)
 
 
+def _build_pos_lookup(times: list[int], pos_arr: list[Any]) -> list[Any] | None:
+    """Align ``pos_arr`` 1:1 with ``times`` by tick when lengths differ (``snap.x is None`` gaps)."""
+    if len(pos_arr) == len(times) or not pos_arr:
+        return None
+    pos_ticks: list[int] = []
+    pos_rows: list[Any] = []
+    for pt in pos_arr:
+        if isinstance(pt, list) and len(pt) >= 3:
+            pos_ticks.append(int(pt[0]))
+            pos_rows.append(pt)
+    if not pos_ticks:
+        return None
+    aligned: list[Any] = []
+    for t in times:
+        pos = bisect.bisect_left(pos_ticks, int(t))
+        if pos == 0:
+            aligned.append(pos_rows[0])
+        elif pos >= len(pos_ticks):
+            aligned.append(pos_rows[-1])
+        else:
+            pick = pos - 1 if (int(t) - pos_ticks[pos - 1]) <= (pos_ticks[pos] - int(t)) else pos
+            aligned.append(pos_rows[pick])
+    return aligned
+
+
 def _rdp_simplify_indices(
     indices: list[int],
     resolutions: list[int],
@@ -228,6 +253,7 @@ def _rdp_simplify_indices(
     *,
     pct_tol: float = 0.02,
     pos_tol: float = 220.0,
+    pin_mask: list[bool] | None = None,
 ) -> list[int]:
     """Simplify smooth linear non-1s segments via Ramer-Douglas-Peucker."""
     if len(indices) <= 3:
@@ -277,13 +303,15 @@ def _rdp_simplify_indices(
             return left[:-1] + right
         return [segment[0], segment[-1]]
 
-    # Partition by pinned indices (all res==1 in normal mode; only hard transitions in tight mode)
+    # Partition by pinned indices (all res==1 in normal mode; fight/death transitions in tight mode)
     out: list[int] = []
     run: list[int] = []
     for pos_in_list, idx in enumerate(indices):
         run.append(idx)
-        is_hard_pin = resolutions[idx] == 1 if pct_tol <= 0.025 else (
-            pos_in_list == 0
+        is_hard_pin = (
+            (pin_mask[idx] if pin_mask is not None else False)
+            or (resolutions[idx] == 1 if pct_tol <= 0.025 else False)
+            or pos_in_list == 0
             or pos_in_list == len(indices) - 1
             or (idx > 0 and idx < len(hp_arr) and ((hp_arr[idx] <= 0 < hp_arr[idx - 1]) or (hp_arr[idx - 1] <= 0 < hp_arr[idx])))
         )
@@ -345,13 +373,17 @@ def apply_adaptive_timeseries(
         mana_arr = p_dict.get("mana_t") or []
         max_mana_arr = p_dict.get("max_mana_t") or []
         pos_arr = p_dict.get("position_log") or []
+        aligned_pos = _build_pos_lookup(times, pos_arr)
+        pos_lookup = aligned_pos if aligned_pos is not None else pos_arr
 
         resolutions: list[int] = [farm_res] * n
         death_transitions: list[bool] = [False] * n
+        pin_mask: list[bool] = [False] * n
         for k in range(n):
             tick = int(times[k])
             if k == 0 or k == n - 1:
                 resolutions[k] = 1
+                pin_mask[k] = True
                 continue
 
             in_my_fight = _in_sorted_windows(tick, p_fights)
@@ -384,6 +416,8 @@ def apply_adaptive_timeseries(
 
             respawn_or_death = (hp <= 0 < prev_hp) or (prev_hp <= 0 < hp)
             death_transitions[k] = respawn_or_death
+            if in_my_fight or respawn_or_death:
+                pin_mask[k] = True
             sharp_burst = (hp_pct_delta >= burst_hp) or (mana_pct_delta >= burst_mana)
             lane_combat_exchange = lane_presence and (
                 recent_pvp or hp_pct_delta >= 0.06 or (not tight and mana_pct_delta >= 0.06)
@@ -414,8 +448,8 @@ def apply_adaptive_timeseries(
                     and mana_pct_delta < 0.025
                 )
                 moved_dist = 0.0
-                if k < len(pos_arr) and k - 1 < len(pos_arr) and len(pos_arr[k]) >= 3 and len(pos_arr[k - 1]) >= 3:
-                    moved_dist = math.hypot(pos_arr[k][1] - pos_arr[k - 1][1], pos_arr[k][2] - pos_arr[k - 1][2])
+                if k < len(pos_lookup) and k - 1 < len(pos_lookup) and len(pos_lookup[k]) >= 3 and len(pos_lookup[k - 1]) >= 3:
+                    moved_dist = math.hypot(pos_lookup[k][1] - pos_lookup[k - 1][1], pos_lookup[k][2] - pos_lookup[k - 1][2])
                 if far_from_enemies and (calm_resources or moved_dist < 50.0) and hp_pct_delta < 0.02 and mana_pct_delta < 0.03:
                     resolutions[k] = 60
                 else:
@@ -448,14 +482,17 @@ def apply_adaptive_timeseries(
             max_hp_arr,
             mana_arr,
             max_mana_arr,
-            pos_arr,
+            pos_lookup,
             pct_tol=(0.04 if tight else 0.02),
             pos_tol=(450.0 if tight else 220.0),
+            pin_mask=pin_mask,
         )
 
         for key in second_series_keys:
             arr = p_dict.get(key)
-            if isinstance(arr, list) and len(arr) > 2:
+            if key == "position_log" and aligned_pos is not None:
+                p_dict[key] = [aligned_pos[idx] for idx in kept_indices]
+            elif isinstance(arr, list) and len(arr) > 2:
                 max_i = len(arr) - 1
                 p_dict[key] = [arr[min(idx, max_i)] for idx in kept_indices]
 

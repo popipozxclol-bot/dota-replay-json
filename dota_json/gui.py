@@ -13,11 +13,12 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from dota_json import __version__
 from dota_json.fetcher import DEFAULT_DOWNLOADS_DIR, CancelledError
-from dota_json.mobile_compat import get_default_cache_dir
+from dota_json.mobile_compat import get_default_cache_dir, load_user_settings, save_user_settings
 from dota_json.parser_engine import ExportOptions, ExportSummary
 from dota_json.pipeline import process_replay
-from dota_json.presets import build_preset_options
+from dota_json.presets import PRESET_DESCRIPTIONS, build_ai_coaching_prompt, build_preset_options
 
 _BG = "#0e1116"
 _CARD = "#161b22"
@@ -50,9 +51,9 @@ class DotaReplayApp:
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Dota 2 Replay → Detailed JSON")
-        self.root.geometry("1000x870")
-        self.root.minsize(880, 760)
+        self.root.title(f"Dota 2 Replay → Detailed JSON v{__version__}")
+        self.root.geometry("1020x900")
+        self.root.minsize(900, 780)
         self.root.configure(bg=_BG)
 
         self._cache_dir = get_default_cache_dir()
@@ -61,13 +62,21 @@ class DotaReplayApp:
         self._worker: threading.Thread | None = None
         self._dict_worker: threading.Thread | None = None
         self._started_at: float | None = None
+        self._last_pct: float | None = None
         self._last_output_path: Path | None = None
+        self._last_summary: ExportSummary | None = None
+        self._last_compact_v2: bool = True
         self._last_stage: str = ""
+        self._active_preset: str = "minmax"
+        self._applying_preset: bool = False
+        self._preset_btns: dict[str, tk.Button] = {}
+        self._cl_child_checks: list[tk.Checkbutton] = []
 
         self._init_vars()
         self._configure_styles()
         self._build_ui()
         self._apply_preset_minmax()
+        self._load_persisted_prefs()
         self._refresh_cache_label()
         self.root.after(100, self._poll_events)
 
@@ -212,14 +221,14 @@ class DotaReplayApp:
         header.pack(fill="x", pady=(0, 10))
         tk.Label(
             header,
-            text="Dota 2 Replay → Detailed JSON",
+            text=f"Dota 2 Replay → Detailed JSON v{__version__}",
             font=("Segoe UI", 17, "bold"),
             fg=_FG,
             bg=_BG,
         ).pack(anchor="w")
         tk.Label(
             header,
-            text="Введите ID матча — приложение скачает реплей, разберёт все события и сохранит JSON в Загрузки",
+            text="Введите ID матча (или несколько через запятую) — приложение скачает реплеи и сохранит JSON",
             font=("Segoe UI", 9),
             fg=_MUTED,
             bg=_BG,
@@ -233,7 +242,7 @@ class DotaReplayApp:
 
         tk.Label(
             input_card,
-            text="ID матча Dota 2 (или ссылка OpenDota / Dotabuff / путь к .dem)",
+            text="ID матча Dota 2 (или ссылки через запятую / путь к .dem)",
             font=("Segoe UI", 9, "bold"),
             fg=_FG,
             bg=_CARD,
@@ -255,6 +264,9 @@ class DotaReplayApp:
         self.input_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
         self.input_entry.bind("<Return>", lambda _e: self._on_start())
         self.input_entry.focus_set()
+        self._make_button(row1, "Вставить", self._on_paste_input, bg=_BTN_SEC).pack(
+            side="right", padx=(6, 0)
+        )
         self._make_button(row1, "Выбрать .dem...", self._on_browse_dem, bg=_BTN_SEC).pack(
             side="right"
         )
@@ -331,13 +343,18 @@ class DotaReplayApp:
         cache_box.pack(side="right")
         self.cache_label = tk.Label(cache_box, text="", font=("Segoe UI", 9), fg=_MUTED, bg=_BG)
         self.cache_label.pack(side="left", padx=(0, 8))
+        self.decode_v2_btn = self._make_button(
+            cache_box, "Декодировать v2...", self._on_decode_v2_file, bg=_BTN_SEC
+        )
+        self.decode_v2_btn.pack(side="left", padx=(0, 6))
         self.update_dict_btn = self._make_button(
             cache_box, "Обновить словари", self._on_update_dict, bg=_BTN_SEC
         )
         self.update_dict_btn.pack(side="left", padx=(0, 6))
-        self._make_button(cache_box, "Очистить кэш", self._on_clear_cache, bg=_BTN_SEC).pack(
-            side="left"
+        self.clear_cache_btn = self._make_button(
+            cache_box, "Очистить кэш", self._on_clear_cache, bg=_BTN_SEC
         )
+        self.clear_cache_btn.pack(side="left")
 
         # Progress & log card
         prog_card = tk.Frame(
@@ -402,6 +419,18 @@ class DotaReplayApp:
         self.show_file_btn = self._make_button(
             self.result_bar, "Показать в папке", self._on_show_in_explorer, bg=_BTN_SEC
         )
+        self.ai_prompt_btn = self._make_button(
+            self.result_bar, "Копировать промпт для ИИ", self._on_copy_ai_prompt, bg="#1f3a5f"
+        )
+        self.ai_hero_var = tk.StringVar(value="Все игроки (общий разбор)")
+        self.ai_hero_combo = ttk.Combobox(
+            self.result_bar,
+            textvariable=self.ai_hero_var,
+            values=["Все игроки (общий разбор)"],
+            state="readonly",
+            width=26,
+            style="Dota.TCombobox",
+        )
 
     def _make_check(
         self,
@@ -433,19 +462,35 @@ class DotaReplayApp:
 
     def _build_tab_main(self, parent: tk.Frame) -> None:
         presets = tk.Frame(parent, bg=_CARD)
-        presets.pack(fill="x", pady=(0, 8))
+        presets.pack(fill="x", pady=(0, 4))
         tk.Label(
             presets, text="Пресеты:", font=("Segoe UI", 9, "bold"), fg=_MUTED, bg=_CARD
         ).pack(side="left", padx=(0, 8))
-        self._make_button(
+        btn_minmax = self._make_button(
             presets, "Min-Max (стандарт)", self._apply_preset_minmax, bg="#9e5a10", padx=12, pady=4
-        ).pack(side="left", padx=(0, 6))
-        self._make_button(
+        )
+        btn_minmax.pack(side="left", padx=(0, 6))
+        btn_max = self._make_button(
             presets, "Максимум (всё)", self._apply_preset_max, bg=_BTN_SEC, padx=12, pady=4
-        ).pack(side="left", padx=(0, 6))
-        self._make_button(
-            presets, "Минимум (~150 КБ)", self._apply_preset_min, bg="#1f3a5f", padx=12, pady=4
-        ).pack(side="left")
+        )
+        btn_max.pack(side="left", padx=(0, 6))
+        btn_min = self._make_button(
+            presets, "Минимум (~100–140 КБ)", self._apply_preset_min, bg=_BTN_SEC, padx=12, pady=4
+        )
+        btn_min.pack(side="left")
+        self._preset_btns = {"minmax": btn_minmax, "max": btn_max, "min": btn_min}
+
+        self.preset_desc_label = tk.Label(
+            parent,
+            text=PRESET_DESCRIPTIONS["minmax"],
+            font=("Segoe UI", 8),
+            fg=_MUTED,
+            bg=_CARD,
+            anchor="w",
+            justify="left",
+            wraplength=920,
+        )
+        self.preset_desc_label.pack(fill="x", pady=(0, 6))
 
         minmax_extras = tk.Frame(
             parent, bg=_CARD, highlightbackground="#6e4214", highlightthickness=1, padx=8, pady=5
@@ -460,18 +505,25 @@ class DotaReplayApp:
         ).pack(anchor="w", pady=(0, 2))
         mm_grid = tk.Frame(minmax_extras, bg=_CARD)
         mm_grid.pack(fill="x")
+        self._mm_checks: dict[str, tk.Checkbutton] = {}
         mm_items = [
-            (self.var_match_profile, "Профиль матча: ранги, тиры Dota+, пати, роли (~2 КБ)"),
-            (self.var_fetch_ranks, "Докачивать ранги OpenDota по профилям (если нет в .dem)"),
-            (self.var_fight_kill_feed, "Хронология убийств и байбеков в драках (~4–7 КБ)"),
-            (self.var_minute_milestones, "Поминутный фарм и урон: lh / dn / xp / hero_dmg (~5–8 КБ)"),
-            (self.var_player_breakdowns, "Типы урона (физ/маг/чист) и источники золота/XP (~2–3 КБ)"),
-            (self.var_key_events, "Ключевые события: БКБ/смоки/байбеки/руны/стрики (~3–6 КБ)"),
+            ("match_profile", self.var_match_profile, "Профиль матча: ранги, тиры Dota+, пати, роли (~2 КБ)"),
+            ("fetch_ranks", self.var_fetch_ranks, "Докачивать ранги OpenDota по профилям (если нет в .dem)"),
+            ("fight_kill_feed", self.var_fight_kill_feed, "Хронология убийств и байбеков в драках (~4–7 КБ)"),
+            ("minute_milestones", self.var_minute_milestones, "Поминутный фарм и урон: lh / dn / xp / hero_dmg (~5–8 КБ)"),
+            ("player_breakdowns", self.var_player_breakdowns, "Типы урона (физ/маг/чист) и источники золота/XP (~2–3 КБ)"),
+            ("key_events", self.var_key_events, "Ключевые события: БКБ/смоки/байбеки/руны/стрики (~3–6 КБ)"),
         ]
-        for idx, (var, label) in enumerate(mm_items):
-            self._make_check(mm_grid, label, var, wraplength=400).grid(
-                row=idx // 2, column=idx % 2, sticky="w", padx=(0, 14), pady=1
+        for idx, (key, var, label) in enumerate(mm_items):
+            chk = self._make_check(
+                mm_grid,
+                label,
+                var,
+                command=self._on_manual_option_change,
+                wraplength=400,
             )
+            chk.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 14), pady=1)
+            self._mm_checks[key] = chk
         mm_grid.columnconfigure(0, weight=1)
         mm_grid.columnconfigure(1, weight=1)
 
@@ -581,7 +633,10 @@ class DotaReplayApp:
             (self.var_drop_tech_ids, "Убрать тех. поля игрока (steam_id, lane_pos, reasons)"),
             (self.var_adaptive_tight, "Строгий адаптивный шаг (1с в драках ↔ 6с/15с/60с + 3.5% RDP)"),
         ):
-            self._make_check(right, txt, var).pack(anchor="w", pady=1)
+            chk = self._make_check(right, txt, var, command=self._on_manual_option_change)
+            chk.pack(anchor="w", pady=1)
+            if var is self.var_keep_nw_only:
+                self._keep_nw_check = chk
 
     def _build_tab_filters(self, parent: tk.Frame) -> None:
         cols = tk.Frame(parent, bg=_CARD)
@@ -594,17 +649,23 @@ class DotaReplayApp:
         tk.Label(
             left, text="Фильтры Combat Log", font=("Segoe UI", 9, "bold"), fg=_FG, bg=_CARD
         ).pack(anchor="w", pady=(0, 4))
-        for var, txt in (
-            (self.var_combat_log, "Включать combat_log"),
-            (self.var_adaptive_log, "Адаптивный контекстный фильтр (убирать фоновые касты вне угроз/драк + счётчик)"),
-            (self.var_cl_key_only, "Только ключевые события (смерти, покупки, выкупы, руны)"),
-            (self.var_cl_damage, "Включать урон (DAMAGE)"),
-            (self.var_cl_heal, "Включать лечение (HEAL)"),
-            (self.var_cl_modifiers, "Включать баффы/дебаффы (MODIFIER_ADD / REMOVE)"),
-            (self.var_cl_casts, "Включать касты способностей/предметов (ABILITY / ITEM)"),
-            (self.var_cl_heroes_only, "Только события героев (без крипов и нейтралов)"),
+        self._cl_child_checks = []
+        for idx, (var, txt) in enumerate(
+            (
+                (self.var_combat_log, "Включать combat_log"),
+                (self.var_adaptive_log, "Адаптивный контекстный фильтр (убирать фоновые касты вне угроз/драк + счётчик)"),
+                (self.var_cl_key_only, "Только ключевые события (смерти, покупки, выкупы, руны)"),
+                (self.var_cl_damage, "Включать урон (DAMAGE)"),
+                (self.var_cl_heal, "Включать лечение (HEAL)"),
+                (self.var_cl_modifiers, "Включать баффы/дебаффы (MODIFIER_ADD / REMOVE)"),
+                (self.var_cl_casts, "Включать касты способностей/предметов (ABILITY / ITEM)"),
+                (self.var_cl_heroes_only, "Только события героев (без крипов и нейтралов)"),
+            )
         ):
-            self._make_check(left, txt, var).pack(anchor="w", pady=1)
+            chk = self._make_check(left, txt, var, command=self._on_manual_option_change)
+            chk.pack(anchor="w", pady=1)
+            if idx > 0:
+                self._cl_child_checks.append(chk)
 
         tk.Label(
             right, text="Секции реплея", font=("Segoe UI", 9, "bold"), fg=_FG, bg=_CARD
@@ -670,6 +731,7 @@ class DotaReplayApp:
         self.interval_combo.configure(
             state="disabled" if self.var_adaptive_series.get() else "readonly"
         )
+        self._on_manual_option_change()
 
     def _on_toggle_optimize(self) -> None:
         optimized = self.var_optimize.get()
@@ -681,99 +743,162 @@ class DotaReplayApp:
         self.var_ability_snaps.set(not optimized)
         self.var_an_farming.set(not optimized)
         self.var_an_fight_pos.set(not optimized)
+        self._on_manual_option_change()
+
+    def _sync_dependent_states(self) -> None:
+        if hasattr(self, "_mm_checks") and "fetch_ranks" in self._mm_checks:
+            self._mm_checks["fetch_ranks"].configure(
+                state="normal" if self.var_match_profile.get() else "disabled"
+            )
+        cl_state = "normal" if self.var_combat_log.get() else "disabled"
+        for chk in self._cl_child_checks:
+            chk.configure(state=cl_state)
+        if hasattr(self, "_keep_nw_check"):
+            self._keep_nw_check.configure(
+                state="disabled" if self.var_drop_economy.get() else "normal"
+            )
+
+    def _highlight_preset(self, preset_id: str | None) -> None:
+        colors = {"minmax": "#9e5a10", "max": _ACCENT, "min": "#1f3a5f"}
+        for pid, btn in self._preset_btns.items():
+            btn.configure(bg=colors[pid] if pid == preset_id else _BTN_SEC)
+        if hasattr(self, "preset_desc_label"):
+            if preset_id in PRESET_DESCRIPTIONS:
+                self.preset_desc_label.configure(text=PRESET_DESCRIPTIONS[preset_id])
+            else:
+                self.preset_desc_label.configure(
+                    text="Пользовательская конфигурация (Custom): настройки изменены вручную."
+                )
+
+    def _on_manual_option_change(self) -> None:
+        self._sync_dependent_states()
+        if not self._applying_preset:
+            self._active_preset = "custom"
+            self._highlight_preset(None)
+
+    def _load_persisted_prefs(self) -> None:
+        prefs = load_user_settings()
+        saved_out = prefs.get("last_out_dir")
+        if isinstance(saved_out, str) and saved_out.strip():
+            self.out_dir_var.set(saved_out.strip())
+        if isinstance(prefs.get("delete_dem"), bool):
+            self.var_delete_dem.set(bool(prefs["delete_dem"]))
+
+    def _save_persisted_prefs(self, extra_match: str = "") -> None:
+        prefs = load_user_settings()
+        prefs["last_out_dir"] = self.out_dir_var.get().strip() or str(DEFAULT_DOWNLOADS_DIR)
+        prefs["delete_dem"] = bool(self.var_delete_dem.get())
+        if extra_match:
+            recent = [str(x) for x in prefs.get("recent_matches", []) if isinstance(x, str)]
+            if extra_match in recent:
+                recent.remove(extra_match)
+            recent.insert(0, extra_match)
+            prefs["recent_matches"] = recent[:10]
+        save_user_settings(prefs)
 
     def _apply_export_options_to_vars(self, opts: ExportOptions) -> None:
-        self.var_optimize.set(opts.optimize_size)
-        self.var_adaptive_series.set(opts.adaptive_timeseries)
-        self.var_adaptive_tight.set(opts.adaptive_tight)
-        self._on_toggle_adaptive_series()
-        inv_interval = {v: k for k, v in _INTERVAL_CHOICES.items()}
-        self.var_interval_label.set(inv_interval.get(opts.sample_interval_s, "1 сек (полный)"))
-        inv_compress = {v: k for k, v in _COMPRESS_CHOICES.items()}
-        self.var_compress_label.set(inv_compress.get(opts.compress_format, "Без сжатия (.json)"))
-        self.var_position_log.set(opts.include_position_log)
-        self.var_drop_minute.set(opts.drop_minute_arrays)
-        self.var_minute_only.set(opts.minute_only_timeseries)
-        self.var_strip_empty.set(opts.strip_empty_fields)
-        self.var_pretty.set(opts.pretty)
-        self.var_combat_log.set(opts.include_combat_log)
-        self.var_adaptive_log.set(opts.adaptive_combat_log)
-        self.var_adaptive_ue.set(opts.adaptive_user_events)
-        self.var_cl_key_only.set(opts.combat_log_key_only)
-        self.var_cl_damage.set(opts.combat_log_damage)
-        self.var_cl_heal.set(opts.combat_log_heal)
-        self.var_cl_modifiers.set(opts.combat_log_modifiers)
-        self.var_cl_casts.set(opts.combat_log_casts)
-        self.var_cl_heroes_only.set(opts.combat_log_heroes_only)
-        self.var_timelines.set(opts.include_fight_timelines)
-        self.var_hero_vis.set(opts.include_hero_visibility)
-        self.var_entity_vis.set(opts.include_entity_visibility)
-        self.var_neutrals.set(opts.include_neutral_creeps)
-        self.var_chat.set(opts.include_chat)
-        self.var_cw_dict.set(opts.include_chat_wheel_dict)
-        self.var_pings.set(opts.include_pings)
-        self.var_map_lines.set(opts.include_map_lines)
-        self.var_disconnects.set(opts.include_disconnects)
-        self.var_draft.set(opts.include_draft)
-        self.var_courier_snaps.set(opts.include_courier_snapshots)
-        self.var_ability_snaps.set(opts.include_ability_snapshots)
-        self.var_embedded_proto.set(opts.include_embedded_proto)
-        self.var_opendota.set(opts.include_opendota_api)
-        self.var_an_pregame.set(opts.include_analysis_pregame)
-        self.var_an_smoke.set(opts.include_analysis_smoke)
-        self.var_an_roshan.set(opts.include_analysis_roshan)
-        self.var_an_farming.set(opts.include_analysis_farming)
-        self.var_an_fight_pos.set(opts.include_analysis_fight_pos)
-        self.var_summary.set(opts.include_summary)
-        self.var_time_strings.set(opts.add_time_strings)
-        self.var_human_names.set(opts.resolve_human_names)
-        self.var_map_regions.set(opts.add_map_regions)
-        self.var_ability_build.set(opts.extract_ability_build)
-        self.var_key_items.set(opts.include_key_item_timings)
-        self.var_tower_timings.set(opts.include_tower_timings)
-        self.var_laning.set(opts.include_laning_summary)
-        self.var_vision_summary.set(opts.include_vision_summary)
-        self.var_uptime.set(opts.include_uptime_stats)
-        self.var_phases.set(opts.include_phase_breakdown)
-        self.var_slim_logs.set(opts.slim_event_logs)
-        self.var_kills_important.set(opts.kills_important_only)
-        self.var_skip_consumables.set(opts.skip_consumable_purchases)
-        self.var_slim_ledger.set(opts.slim_gold_ledger)
-        self.var_slim_fights.set(opts.slim_fights)
-        self.var_compact_ue.set(opts.compact_user_events)
-        self.var_compact_vis_runes.set(opts.compact_vision_and_runes)
-        self.var_grid_coords.set(opts.grid_coordinates)
-        self.var_delta_pos.set(opts.delta_pos_grid)
-        self.var_strip_prefixes.set(opts.strip_npc_prefixes)
-        self.var_dedup_shared.set(opts.dedup_shared_data)
-        self.var_sparse_max_hp.set(opts.sparse_max_hp)
-        self.var_compact_tuples.set(opts.compact_tuples)
-        self.var_drop_economy.set(opts.drop_economy_arrays)
-        self.var_keep_nw_only.set(opts.keep_net_worth_only)
-        self.var_gl_final_only.set(opts.gold_ledger_final_only)
-        self.var_drop_tech_ids.set(opts.drop_player_tech_ids)
-        self.var_damage_important.set(opts.damage_important_only)
-        self.var_fight_kill_feed.set(opts.include_fight_kill_feed)
-        self.var_minute_milestones.set(opts.include_minute_milestones)
-        self.var_player_breakdowns.set(opts.include_player_breakdowns)
-        self.var_key_events.set(opts.include_key_events)
-        self.var_match_profile.set(opts.include_match_profile)
-        self.var_fetch_ranks.set(opts.fetch_ranks)
-        self.var_compact_v2.set(opts.ultra_compact_v2)
+        self._applying_preset = True
+        try:
+            self.var_optimize.set(opts.optimize_size)
+            self.var_adaptive_series.set(opts.adaptive_timeseries)
+            self.var_adaptive_tight.set(opts.adaptive_tight)
+            self._on_toggle_adaptive_series()
+            inv_interval = {v: k for k, v in _INTERVAL_CHOICES.items()}
+            self.var_interval_label.set(inv_interval.get(opts.sample_interval_s, "1 сек (полный)"))
+            inv_compress = {v: k for k, v in _COMPRESS_CHOICES.items()}
+            self.var_compress_label.set(inv_compress.get(opts.compress_format, "Без сжатия (.json)"))
+            self.var_position_log.set(opts.include_position_log)
+            self.var_drop_minute.set(opts.drop_minute_arrays)
+            self.var_minute_only.set(opts.minute_only_timeseries)
+            self.var_strip_empty.set(opts.strip_empty_fields)
+            self.var_pretty.set(opts.pretty)
+            self.var_combat_log.set(opts.include_combat_log)
+            self.var_adaptive_log.set(opts.adaptive_combat_log)
+            self.var_adaptive_ue.set(opts.adaptive_user_events)
+            self.var_cl_key_only.set(opts.combat_log_key_only)
+            self.var_cl_damage.set(opts.combat_log_damage)
+            self.var_cl_heal.set(opts.combat_log_heal)
+            self.var_cl_modifiers.set(opts.combat_log_modifiers)
+            self.var_cl_casts.set(opts.combat_log_casts)
+            self.var_cl_heroes_only.set(opts.combat_log_heroes_only)
+            self.var_timelines.set(opts.include_fight_timelines)
+            self.var_hero_vis.set(opts.include_hero_visibility)
+            self.var_entity_vis.set(opts.include_entity_visibility)
+            self.var_neutrals.set(opts.include_neutral_creeps)
+            self.var_chat.set(opts.include_chat)
+            self.var_cw_dict.set(opts.include_chat_wheel_dict)
+            self.var_pings.set(opts.include_pings)
+            self.var_map_lines.set(opts.include_map_lines)
+            self.var_disconnects.set(opts.include_disconnects)
+            self.var_draft.set(opts.include_draft)
+            self.var_courier_snaps.set(opts.include_courier_snapshots)
+            self.var_ability_snaps.set(opts.include_ability_snapshots)
+            self.var_embedded_proto.set(opts.include_embedded_proto)
+            self.var_opendota.set(opts.include_opendota_api)
+            self.var_an_pregame.set(opts.include_analysis_pregame)
+            self.var_an_smoke.set(opts.include_analysis_smoke)
+            self.var_an_roshan.set(opts.include_analysis_roshan)
+            self.var_an_farming.set(opts.include_analysis_farming)
+            self.var_an_fight_pos.set(opts.include_analysis_fight_pos)
+            self.var_summary.set(opts.include_summary)
+            self.var_time_strings.set(opts.add_time_strings)
+            self.var_human_names.set(opts.resolve_human_names)
+            self.var_map_regions.set(opts.add_map_regions)
+            self.var_ability_build.set(opts.extract_ability_build)
+            self.var_key_items.set(opts.include_key_item_timings)
+            self.var_tower_timings.set(opts.include_tower_timings)
+            self.var_laning.set(opts.include_laning_summary)
+            self.var_vision_summary.set(opts.include_vision_summary)
+            self.var_uptime.set(opts.include_uptime_stats)
+            self.var_phases.set(opts.include_phase_breakdown)
+            self.var_slim_logs.set(opts.slim_event_logs)
+            self.var_kills_important.set(opts.kills_important_only)
+            self.var_skip_consumables.set(opts.skip_consumable_purchases)
+            self.var_slim_ledger.set(opts.slim_gold_ledger)
+            self.var_slim_fights.set(opts.slim_fights)
+            self.var_compact_ue.set(opts.compact_user_events)
+            self.var_compact_vis_runes.set(opts.compact_vision_and_runes)
+            self.var_grid_coords.set(opts.grid_coordinates)
+            self.var_delta_pos.set(opts.delta_pos_grid)
+            self.var_strip_prefixes.set(opts.strip_npc_prefixes)
+            self.var_dedup_shared.set(opts.dedup_shared_data)
+            self.var_sparse_max_hp.set(opts.sparse_max_hp)
+            self.var_compact_tuples.set(opts.compact_tuples)
+            self.var_drop_economy.set(opts.drop_economy_arrays)
+            self.var_keep_nw_only.set(opts.keep_net_worth_only)
+            self.var_gl_final_only.set(opts.gold_ledger_final_only)
+            self.var_drop_tech_ids.set(opts.drop_player_tech_ids)
+            self.var_damage_important.set(opts.damage_important_only)
+            self.var_fight_kill_feed.set(opts.include_fight_kill_feed)
+            self.var_minute_milestones.set(opts.include_minute_milestones)
+            self.var_player_breakdowns.set(opts.include_player_breakdowns)
+            self.var_key_events.set(opts.include_key_events)
+            self.var_match_profile.set(opts.include_match_profile)
+            self.var_fetch_ranks.set(opts.fetch_ranks)
+            self.var_compact_v2.set(opts.ultra_compact_v2)
+        finally:
+            self._applying_preset = False
+        self._sync_dependent_states()
 
     def _apply_preset_max(self) -> None:
+        self._active_preset = "max"
         self._apply_export_options_to_vars(build_preset_options("max"))
+        self._highlight_preset("max")
         self._append_log("Применён пресет: Максимум (всё + вся конкретика, без сжатия).")
 
     def _apply_preset_minmax(self) -> None:
+        self._active_preset = "minmax"
         self._apply_export_options_to_vars(build_preset_options("minmax"))
+        self._highlight_preset("minmax")
         self._append_log(
-            "Применён пресет: Min-Max (базовый стандарт: адаптивные ряды + v2 сжатие ~200 КБ)."
+            "Применён пресет: Min-Max (базовый стандарт: адаптивные ряды + v2 сжатие ~150–220 КБ)."
         )
 
     def _apply_preset_min(self) -> None:
+        self._active_preset = "min"
         self._apply_export_options_to_vars(build_preset_options("min"))
-        self._append_log("Применён пресет: Минимум (~150 КБ: summary, ранги, бои, тайминги, key_events).")
+        self._highlight_preset("min")
+        self._append_log("Применён пресет: Минимум (~100–140 КБ: summary, ранги, бои, тайминги, key_events).")
 
     def _make_button(
         self,
@@ -831,14 +956,91 @@ class DotaReplayApp:
 
     def _refresh_cache_label(self) -> None:
         if not self._cache_dir.exists():
-            self.cache_label.configure(text="Кэш .dem: 0 файл(ов), 0.0 МБ")
+            self.cache_label.configure(text="Кэш .dem: 0 ф., 0.0 МБ")
             return
         try:
-            dem_files = [f for f in self._cache_dir.glob("*.dem") if f.is_file()]
+            dem_files = [
+                f
+                for pat in ("*.dem", "*.dem.bz2", "*.dem.zst")
+                for f in self._cache_dir.glob(pat)
+                if f.is_file()
+            ]
             total = sum(f.stat().st_size for f in dem_files)
             self.cache_label.configure(text=f"Кэш .dem: {len(dem_files)} ф., {total / (1024 * 1024):.1f} МБ")
         except OSError:
             self.cache_label.configure(text="Кэш .dem: недоступен")
+
+    def _on_paste_input(self) -> None:
+        try:
+            text = self.root.clipboard_get().strip()
+        except Exception:
+            return
+        if text:
+            self.input_var.set(text)
+
+    def _on_decode_v2_file(self) -> None:
+        path_str = filedialog.askopenfilename(
+            title="Выберите compact_v2 JSON для восстановления",
+            initialdir=self.out_dir_var.get() or str(DEFAULT_DOWNLOADS_DIR),
+            filetypes=[("JSON files", "*.json *.json.gz *.json.zst"), ("All files", "*.*")],
+        )
+        if not path_str:
+            return
+        src_path = Path(path_str)
+        try:
+            import gzip
+            import json
+            from dota_json.decoder import decode_compact_v2
+            from dota_json.parser_engine import write_json_file
+
+            low = src_path.name.lower()
+            if low.endswith(".gz"):
+                with gzip.open(src_path, "rt", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            elif low.endswith(".zst"):
+                import zstandard as zstd  # type: ignore
+
+                with src_path.open("rb") as fh:
+                    payload = json.loads(zstd.ZstdDecompressor().decompress(fh.read()).decode("utf-8"))
+            else:
+                payload = json.loads(src_path.read_text(encoding="utf-8"))
+
+            decoded = decode_compact_v2(payload)
+            stem = src_path.name
+            for ext in (".json.gz", ".json.zst", ".json"):
+                if stem.lower().endswith(ext):
+                    stem = stem[: -len(ext)]
+                    break
+            out_path, size_b = write_json_file(
+                decoded,
+                src_path.parent / f"{stem}_decoded.json",
+                pretty=self.var_pretty.get(),
+                compress_format="none",
+            )
+            self._last_output_path = out_path
+            self.status_var.set("Файл v2 декодирован.")
+            self.result_label.configure(text=f"Декодирован: {out_path.name} ({size_b / (1024 * 1024):.2f} МБ)")
+            self.open_json_btn.pack(side="right", padx=(6, 0))
+            self.show_file_btn.pack(side="right")
+            self._append_log(f"v2 декодирован в: {out_path}")
+        except Exception as exc:
+            messagebox.showerror("Ошибка декодирования", str(exc))
+
+    def _on_copy_ai_prompt(self) -> None:
+        hero = self.ai_hero_var.get() if hasattr(self, "ai_hero_var") else None
+        prompt = build_ai_coaching_prompt(
+            self._last_summary,
+            hero_name=hero,
+            is_compact_v2=self._last_compact_v2,
+        )
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(prompt)
+            self.root.update_idletasks()
+            self.status_var.set("Промпт для ИИ скопирован в буфер обмена.")
+            self._append_log(f"Скопирован промпт для ИИ (фокус: {hero or 'все игроки'}).")
+        except Exception as exc:
+            messagebox.showerror("Ошибка буфера обмена", str(exc))
 
     def _on_browse_dem(self) -> None:
         path = filedialog.askopenfilename(
@@ -987,6 +1189,19 @@ class DotaReplayApp:
             ultra_compact_v2=self.var_compact_v2.get(),
         )
 
+    def _parse_targets(self, raw_input: str) -> list[str]:
+        p = Path(raw_input)
+        if p.exists():
+            return [raw_input]
+        return [item.strip() for chunk in raw_input.replace("\n", ",").split(",") for item in [chunk.strip()] if item]
+
+    def _set_busy_controls(self, busy: bool) -> None:
+        self.start_btn.configure(state="disabled" if busy else "normal")
+        self.update_dict_btn.configure(state="disabled" if busy else "normal")
+        self.decode_v2_btn.configure(state="disabled" if busy else "normal")
+        self.clear_cache_btn.configure(state="disabled" if busy else "normal")
+        self.cancel_btn.configure(state="normal" if busy else "disabled")
+
     def _on_start(self) -> None:
         if self._is_busy():
             return
@@ -995,40 +1210,59 @@ class DotaReplayApp:
             messagebox.showwarning("Нет ID матча", "Введите ID матча Dota 2 или выберите файл .dem.")
             return
 
+        targets = self._parse_targets(raw_input)
+        if not targets:
+            messagebox.showwarning("Нет ID матча", "Введите корректный ID матча или путь к .dem.")
+            return
+
         out_dir = Path(self.out_dir_var.get().strip() or DEFAULT_DOWNLOADS_DIR)
         opts = self._build_export_options()
         delete_dem = self.var_delete_dem.get()
+        self._save_persisted_prefs(targets[0] if len(targets) == 1 else "")
 
         self._cancel_event.clear()
         self._started_at = time.monotonic()
+        self._last_pct = None
         self._last_stage = ""
         self._last_output_path = None
+        self._last_summary = None
+        self._last_compact_v2 = bool(opts.ultra_compact_v2)
         self.result_label.configure(text="")
         self.open_json_btn.pack_forget()
         self.show_file_btn.pack_forget()
-        self.start_btn.configure(state="disabled")
-        self.update_dict_btn.configure(state="disabled")
-        self.cancel_btn.configure(state="normal")
+        self.ai_prompt_btn.pack_forget()
+        self.ai_hero_combo.pack_forget()
+        self._set_busy_controls(True)
         self.progressbar.stop()
         self.progressbar.configure(mode="indeterminate", value=0)
         self.progressbar.start(12)
-        self._append_log(f"Запуск обработки: {raw_input}")
+        self._append_log(
+            f"Запуск обработки ({len(targets)}): {raw_input}"
+            if len(targets) > 1
+            else f"Запуск обработки: {raw_input}"
+        )
 
         def _worker() -> None:
-            def _progress(stage: str, pct: float | None, msg: str) -> None:
-                self._events.put(("progress", (stage, pct, msg)))
-
+            total = len(targets)
+            summaries: list[ExportSummary] = []
             try:
-                summary = process_replay(
-                    raw_input,
-                    output_dir=out_dir,
-                    cache_dir=self._cache_dir,
-                    options=opts,
-                    delete_dem_after=delete_dem,
-                    on_progress=_progress,
-                    is_cancelled=self._cancel_event.is_set,
-                )
-                self._events.put(("done", summary))
+                for idx, target in enumerate(targets, start=1):
+                    prefix = f"[{idx}/{total}] " if total > 1 else ""
+
+                    def _progress(stage: str, pct: float | None, msg: str, pref: str = prefix) -> None:
+                        self._events.put(("progress", (stage, pct, f"{pref}{msg}")))
+
+                    summary = process_replay(
+                        target,
+                        output_dir=out_dir,
+                        cache_dir=self._cache_dir,
+                        options=opts,
+                        delete_dem_after=delete_dem,
+                        on_progress=_progress,
+                        is_cancelled=self._cancel_event.is_set,
+                    )
+                    summaries.append(summary)
+                self._events.put(("done", summaries[-1] if len(summaries) == 1 else summaries))
             except CancelledError as exc:
                 self._events.put(("cancelled", str(exc)))
             except Exception as exc:
@@ -1046,7 +1280,11 @@ class DotaReplayApp:
     def _poll_events(self) -> None:
         if self._started_at is not None and self._worker and self._worker.is_alive():
             elapsed = int(time.monotonic() - self._started_at)
-            self.timer_var.set(f"Прошло: {elapsed // 60:02d}:{elapsed % 60:02d}")
+            eta_txt = ""
+            if self._last_pct is not None and 0.05 <= self._last_pct < 0.99:
+                eta_s = max(1, int(elapsed * (1.0 - self._last_pct) / self._last_pct))
+                eta_txt = f" | ~{eta_s // 60:02d}:{eta_s % 60:02d}"
+            self.timer_var.set(f"Прошло: {elapsed // 60:02d}:{elapsed % 60:02d}{eta_txt}")
 
         while True:
             try:
@@ -1056,6 +1294,7 @@ class DotaReplayApp:
 
             if kind == "progress":
                 stage, pct, msg = payload  # type: ignore[misc]
+                self._last_pct = pct
                 self.status_var.set(msg)
                 if pct is None:
                     if str(self.progressbar["mode"]) != "indeterminate":
@@ -1072,50 +1311,62 @@ class DotaReplayApp:
                     self._last_stage = stage
 
             elif kind == "done":
-                summary: ExportSummary = payload  # type: ignore[assignment]
+                summaries = payload if isinstance(payload, list) else [payload]
+                summary: ExportSummary = summaries[-1]  # type: ignore[assignment]
                 self.progressbar.stop()
                 self.progressbar.configure(mode="determinate", value=100)
-                self.start_btn.configure(state="normal")
-                self.update_dict_btn.configure(state="normal")
-                self.cancel_btn.configure(state="disabled")
+                self._set_busy_controls(False)
                 self._refresh_cache_label()
-
-                winner = (
-                    "Победа Radiant"
-                    if summary.radiant_win is True
-                    else "Победа Dire"
-                    if summary.radiant_win is False
-                    else "Победитель неизвестен"
-                )
-                dur_m, dur_s = divmod(summary.duration_s, 60)
-                size_mb = summary.file_size_bytes / (1024 * 1024)
-                info = (
-                    f"Матч {summary.match_id} | {summary.radiant_team} {summary.radiant_score}:"
-                    f"{summary.dire_score} {summary.dire_team} | {winner} | {dur_m}:{dur_s:02d} | "
-                    f"{size_mb:.2f} МБ"
-                )
-                self.status_var.set(f"Готово за {summary.total_seconds:.1f}с")
-                self.result_label.configure(text=info)
                 self._last_output_path = summary.output_path
+                self._last_summary = summary
+
+                hero_choices = ["Все игроки (общий разбор)"] + [
+                    f"{p['hero']} ({p['team']})" for p in (summary.players_summary or [])
+                ]
+                self.ai_hero_combo.configure(values=hero_choices)
+                self.ai_hero_var.set(hero_choices[0])
+
+                if len(summaries) > 1:
+                    total_mb = sum(s.file_size_bytes for s in summaries) / (1024 * 1024)
+                    total_sec = sum(s.total_seconds for s in summaries)
+                    info = f"Пакет готов: {len(summaries)} матч(ей) | {total_mb:.2f} МБ | {total_sec:.1f}с"
+                    self.status_var.set(f"Готово ({len(summaries)} матчей).")
+                    self._append_log(f"УСПЕХ: {info} -> {summary.output_path.parent}")
+                else:
+                    winner = (
+                        "Победа Radiant"
+                        if summary.radiant_win is True
+                        else "Победа Dire"
+                        if summary.radiant_win is False
+                        else "Победитель неизвестен"
+                    )
+                    dur_m, dur_s = divmod(summary.duration_s, 60)
+                    size_mb = summary.file_size_bytes / (1024 * 1024)
+                    info = (
+                        f"Матч {summary.match_id} | {summary.radiant_team} {summary.radiant_score}:"
+                        f"{summary.dire_score} {summary.dire_team} | {winner} | {dur_m}:{dur_s:02d} | "
+                        f"{size_mb:.2f} МБ"
+                    )
+                    self.status_var.set(f"Готово за {summary.total_seconds:.1f}с")
+                    self._append_log(f"УСПЕХ: {summary.output_path} ({size_mb:.2f} МБ)")
+
+                self.result_label.configure(text=info)
                 self.open_json_btn.pack(side="right", padx=(6, 0))
-                self.show_file_btn.pack(side="right")
-                self._append_log(f"УСПЕХ: {summary.output_path} ({size_mb:.2f} МБ)")
+                self.show_file_btn.pack(side="right", padx=(6, 0))
+                self.ai_prompt_btn.pack(side="right", padx=(6, 0))
+                self.ai_hero_combo.pack(side="right")
 
             elif kind == "cancelled":
                 self.progressbar.stop()
                 self.progressbar.configure(mode="determinate", value=0)
-                self.start_btn.configure(state="normal")
-                self.update_dict_btn.configure(state="normal")
-                self.cancel_btn.configure(state="disabled")
+                self._set_busy_controls(False)
                 self.status_var.set("Отменено.")
                 self._append_log(f"Отменено: {payload}")
 
             elif kind == "error":
                 self.progressbar.stop()
                 self.progressbar.configure(mode="determinate", value=0)
-                self.start_btn.configure(state="normal")
-                self.update_dict_btn.configure(state="normal")
-                self.cancel_btn.configure(state="disabled")
+                self._set_busy_controls(False)
                 self.status_var.set("Ошибка.")
                 self._append_log(f"ОШИБКА: {payload}")
                 messagebox.showerror("Ошибка", str(payload))
@@ -1124,8 +1375,7 @@ class DotaReplayApp:
                 stats: dict[str, int] = payload  # type: ignore[assignment]
                 self.progressbar.stop()
                 self.progressbar.configure(mode="determinate", value=100)
-                self.start_btn.configure(state="normal")
-                self.update_dict_btn.configure(state="normal")
+                self._set_busy_controls(False)
                 msg = (
                     f"Словари обновлены: chat_wheel={stats['chat_wheel_total']} "
                     f"(+{stats['chat_wheel_added']} новых, ~{stats['chat_wheel_updated']} обн.), "
@@ -1138,8 +1388,7 @@ class DotaReplayApp:
             elif kind == "dict_error":
                 self.progressbar.stop()
                 self.progressbar.configure(mode="determinate", value=0)
-                self.start_btn.configure(state="normal")
-                self.update_dict_btn.configure(state="normal")
+                self._set_busy_controls(False)
                 self.status_var.set("Ошибка обновления словаря.")
                 self._append_log(f"ОШИБКА обновления словаря: {payload}")
                 messagebox.showerror("Ошибка обновления словаря", str(payload))

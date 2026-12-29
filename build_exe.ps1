@@ -28,4 +28,15 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-Write-Host "Built: $(Join-Path $PSScriptRoot 'dist\DotaReplayJSON.exe')"
+$exePath = Join-Path $PSScriptRoot "dist\DotaReplayJSON.exe"
+if (-not (Test-Path $exePath)) {
+    Write-Error "Expected EXE not found: $exePath"
+    exit 1
+}
+
+& $exePath --version
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $exePath --help | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "Built & smoke-checked: $exePath"

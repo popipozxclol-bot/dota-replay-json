@@ -14,17 +14,25 @@ from dota_json.mobile_compat import install_mobile_compat
 
 install_mobile_compat()
 
+from dota_json import __version__  # noqa: E402
 from dota_json.fetcher import CancelledError  # noqa: E402
 from dota_json.mobile_compat import (  # noqa: E402
     get_default_cache_dir,
     get_default_downloads_dir,
     is_android,
+    load_user_settings,
     open_android_document_picker,
     publish_to_android_downloads,
+    save_user_settings,
 )
 from dota_json.parser_engine import ExportOptions, ExportSummary  # noqa: E402
 from dota_json.pipeline import process_replay  # noqa: E402
-from dota_json.presets import PRESET_DESCRIPTIONS, PRESET_LABELS, build_preset_options  # noqa: E402
+from dota_json.presets import (  # noqa: E402
+    PRESET_DESCRIPTIONS,
+    PRESET_LABELS,
+    build_ai_coaching_prompt,
+    build_preset_options,
+)
 
 
 def _request_android_permissions() -> None:
@@ -63,7 +71,13 @@ def _share_or_copy_path(path: Path, share_uri: str | None = None) -> str:
                 StrictMode.setVmPolicy(VmPolicyBuilder().build())
                 uri = Uri.fromFile(File(str(path)))
 
-            mime = "application/gzip" if path.name.endswith(".gz") else "application/json"
+            mime = (
+                "application/zstd"
+                if path.name.endswith(".zst")
+                else "application/gzip"
+                if path.name.endswith(".gz")
+                else "application/json"
+            )
             intent = Intent(Intent.ACTION_SEND)
             intent.setType(mime)
             intent.putExtra(Intent.EXTRA_STREAM, uri)
@@ -113,7 +127,7 @@ def launch_mobile_app(initial_input: str = "") -> None:
     _GREEN = (0.180, 0.627, 0.263, 1)
 
     class DotaMobileApp(App):
-        title = "Dota 2 Replay → JSON"
+        title = f"Dota 2 Replay → JSON v{__version__}"
 
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
@@ -122,7 +136,11 @@ def launch_mobile_app(initial_input: str = "") -> None:
             self._worker: threading.Thread | None = None
             self._dict_worker: threading.Thread | None = None
             self._started_at: float | None = None
+            self._timer_ev: Any = None
+            self._last_status_msg: str = "Обработка..."
             self._last_output: Path | None = None
+            self._last_summary: ExportSummary | None = None
+            self._last_compact_v2: bool = True
             self._last_share_uri: str | None = None
             self._cache_dir = get_default_cache_dir()
             self._auto_out_dir_str = ""
@@ -153,7 +171,7 @@ def launch_mobile_app(initial_input: str = "") -> None:
 
             # Header
             header = Label(
-                text="[b]Dota 2 Replay → Detailed JSON[/b]\n[color=#8b949e]Мобильная версия (Android / Kivy)[/color]",
+                text=f"[b]Dota 2 Replay → Detailed JSON v{__version__}[/b]\n[color=#8b949e]Мобильная версия (Android / Kivy)[/color]",
                 markup=True,
                 font_size=sp(18),
                 halign="left",
@@ -166,30 +184,39 @@ def launch_mobile_app(initial_input: str = "") -> None:
 
             # Input section
             root.add_widget(self._section_title("Матч (ID, ссылка или .dem)"))
+            in_row = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(46))
             self.input_box = TextInput(
                 text=initial_input,
                 hint_text="Например: 9125338298 или путь к .dem",
                 multiline=False,
                 font_size=sp(15),
-                size_hint_y=None,
-                height=dp(46),
                 background_color=(0.043, 0.055, 0.075, 1),
                 foreground_color=(0.90, 0.93, 0.95, 1),
                 cursor_color=(0.9, 0.3, 0.2, 1),
                 padding=[dp(10), dp(12), dp(10), dp(10)],
             )
-            root.add_widget(self.input_box)
+            paste_btn = Button(
+                text="Вставить",
+                background_normal="",
+                background_color=_SEC,
+                font_size=sp(13),
+                size_hint_x=0.30,
+            )
+            paste_btn.bind(on_release=lambda *_: self._on_paste())
+            in_row.add_widget(self.input_box)
+            in_row.add_widget(paste_btn)
+            root.add_widget(in_row)
 
             file_row = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(42))
-            pick_btn = Button(text="Выбрать .dem", background_normal="", background_color=_SEC, font_size=sp(13))
-            pick_btn.bind(on_release=lambda *_: self._open_file_picker())
-            dict_btn = Button(text="Обновить фразы", background_normal="", background_color=_SEC, font_size=sp(13))
-            dict_btn.bind(on_release=lambda *_: self._on_update_dicts())
-            clear_btn = Button(text="Очистить кэш", background_normal="", background_color=_SEC, font_size=sp(13))
-            clear_btn.bind(on_release=lambda *_: self._on_clear_cache())
-            file_row.add_widget(pick_btn)
-            file_row.add_widget(dict_btn)
-            file_row.add_widget(clear_btn)
+            self.pick_btn = Button(text="Выбрать .dem", background_normal="", background_color=_SEC, font_size=sp(13))
+            self.pick_btn.bind(on_release=lambda *_: self._open_file_picker())
+            self.dict_btn = Button(text="Обновить фразы", background_normal="", background_color=_SEC, font_size=sp(13))
+            self.dict_btn.bind(on_release=lambda *_: self._on_update_dicts())
+            self.clear_btn = Button(text="Очистить кэш", background_normal="", background_color=_SEC, font_size=sp(13))
+            self.clear_btn.bind(on_release=lambda *_: self._on_clear_cache())
+            file_row.add_widget(self.pick_btn)
+            file_row.add_widget(self.dict_btn)
+            file_row.add_widget(self.clear_btn)
             root.add_widget(file_row)
 
             self.cache_lbl = Label(
@@ -244,7 +271,7 @@ def launch_mobile_app(initial_input: str = "") -> None:
                 halign="left",
                 valign="top",
                 size_hint_y=None,
-                height=dp(48),
+                height=dp(58),
             )
             self.preset_desc_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0], None)))
             root.add_widget(self.preset_desc_lbl)
@@ -252,12 +279,14 @@ def launch_mobile_app(initial_input: str = "") -> None:
             # Detail toggles
             root.add_widget(self._section_title("Настройка конкретики и опций"))
             toggles = [
-                ("match_profile", "Ранги (OpenDota + .dem), тиры, пати, MVP"),
+                ("match_profile", "Профиль матча: ранги, тиры Dota+, пати, MVP"),
+                ("fetch_ranks", "Докачивать ранги OpenDota (если нет в .dem)"),
                 ("fight_kill_feed", "Убийства и байбеки в драках"),
                 ("minute_milestones", "Поминутный фарм и урон (lh/dn/xp/dmg)"),
                 ("player_breakdowns", "Типы урона и источники золота/XP"),
                 ("key_events", "Ключевые события (key_events)"),
                 ("position_log", "Позиции героев на карте (pos_grid)"),
+                ("compact_v2", "Сжатие Variant B lossless v2 (_v2)"),
                 ("gzip", "Сжать результат в .json.gz"),
                 ("delete_dem", "Удалять .dem из кэша после парсинга"),
             ]
@@ -270,6 +299,9 @@ def launch_mobile_app(initial_input: str = "") -> None:
                 row.add_widget(lbl)
                 row.add_widget(sw)
                 root.add_widget(row)
+            self._switches["match_profile"].bind(
+                active=lambda _s, val: setattr(self._switches["fetch_ranks"], "disabled", not val)
+            )
 
             # Action buttons
             act_row = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(50))
@@ -334,10 +366,36 @@ def launch_mobile_app(initial_input: str = "") -> None:
             )
             root.add_widget(self.log_box)
 
+            util_row = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(40))
+            self.ai_prompt_btn = Button(
+                text="Промпт ИИ",
+                background_normal="",
+                background_color=_MIN,
+                font_size=sp(13),
+                disabled=True,
+            )
+            self.ai_prompt_btn.bind(on_release=lambda *_: self._on_copy_ai_prompt())
+            copy_log_btn = Button(
+                text="Копировать лог",
+                background_normal="",
+                background_color=_SEC,
+                font_size=sp(13),
+            )
+            copy_log_btn.bind(on_release=lambda *_: self._on_copy_log())
+            util_row.add_widget(self.ai_prompt_btn)
+            util_row.add_widget(copy_log_btn)
+            root.add_widget(util_row)
+
             self._select_preset("minmax")
+            prefs = load_user_settings()
             self._auto_out_dir_str = str(self._resolve_initial_out_dir())
-            if hasattr(self, "out_box"):
+            saved_out = prefs.get("last_out_dir")
+            if isinstance(saved_out, str) and saved_out.strip() and hasattr(self, "out_box"):
+                self.out_box.text = saved_out.strip()
+            elif hasattr(self, "out_box"):
                 self.out_box.text = self._auto_out_dir_str
+            if isinstance(prefs.get("delete_dem"), bool):
+                self._switches["delete_dem"].active = bool(prefs["delete_dem"])
             self._refresh_cache_label()
             scroll.add_widget(root)
             return scroll
@@ -373,6 +431,10 @@ def launch_mobile_app(initial_input: str = "") -> None:
             if len(new_text) > 12000:
                 new_text = new_text[-10000:]
             self.log_box.text = new_text
+            try:
+                self.log_box.cursor = (0, len(self.log_box._lines))
+            except Exception:
+                pass
 
         def _is_busy(self) -> bool:
             return bool(
@@ -381,7 +443,15 @@ def launch_mobile_app(initial_input: str = "") -> None:
             )
 
         def _refresh_cache_label(self) -> None:
-            files = list(self._cache_dir.glob("*.dem")) if self._cache_dir.exists() else []
+            if self._cache_dir.exists():
+                files = [
+                    f
+                    for pat in ("*.dem", "*.dem.bz2", "*.dem.zst")
+                    for f in self._cache_dir.glob(pat)
+                    if f.is_file()
+                ]
+            else:
+                files = []
             mb = sum(f.stat().st_size for f in files) / (1024 * 1024)
             self.cache_lbl.text = f"Кэш реплеев: {len(files)} файл(ов), {mb:.1f} МБ"
 
@@ -395,11 +465,14 @@ def launch_mobile_app(initial_input: str = "") -> None:
                     btn.background_color = _SEC
             self.preset_desc_lbl.text = PRESET_DESCRIPTIONS[preset_id]
             self._switches["match_profile"].active = opts.include_match_profile
+            self._switches["fetch_ranks"].active = opts.fetch_ranks
+            self._switches["fetch_ranks"].disabled = not opts.include_match_profile
             self._switches["fight_kill_feed"].active = opts.include_fight_kill_feed
             self._switches["minute_milestones"].active = opts.include_minute_milestones
             self._switches["player_breakdowns"].active = opts.include_player_breakdowns
             self._switches["key_events"].active = opts.include_key_events
             self._switches["position_log"].active = opts.include_position_log
+            self._switches["compact_v2"].active = opts.ultra_compact_v2
             self._switches["gzip"].active = opts.compress_format == "gzip"
             self._log(f"Пресет: {PRESET_LABELS[preset_id]}")
 
@@ -409,12 +482,13 @@ def launch_mobile_app(initial_input: str = "") -> None:
             return replace(
                 base,
                 include_match_profile=mp,
-                fetch_ranks=mp,
+                fetch_ranks=(mp and self._switches["fetch_ranks"].active),
                 include_fight_kill_feed=self._switches["fight_kill_feed"].active,
                 include_minute_milestones=self._switches["minute_milestones"].active,
                 include_player_breakdowns=self._switches["player_breakdowns"].active,
                 include_key_events=self._switches["key_events"].active,
                 include_position_log=self._switches["position_log"].active,
+                ultra_compact_v2=self._switches["compact_v2"].active,
                 compress_format="gzip" if self._switches["gzip"].active else "none",
             )
 
@@ -477,16 +551,57 @@ def launch_mobile_app(initial_input: str = "") -> None:
             self._refresh_cache_label()
             self._log(f"Кэш очищен ({cnt} объектов).")
 
+        def _set_action_buttons(self, busy: bool, *, allow_cancel: bool = False) -> None:
+            self.start_btn.disabled = busy
+            self.pick_btn.disabled = busy
+            self.dict_btn.disabled = busy
+            self.clear_btn.disabled = busy
+            self.cancel_btn.disabled = not (busy and allow_cancel)
+
+        def _on_paste(self) -> None:
+            try:
+                from kivy.core.clipboard import Clipboard
+
+                txt = (Clipboard.paste() or "").strip()
+                if txt:
+                    self.input_box.text = txt
+            except Exception as exc:
+                self._log(f"Не удалось вставить: {exc}")
+
+        def _on_copy_log(self) -> None:
+            try:
+                from kivy.core.clipboard import Clipboard
+
+                Clipboard.copy(self.log_box.text or "")
+                self.status_lbl.text = "Лог скопирован в буфер."
+            except Exception as exc:
+                self._log(f"Не удалось скопировать лог: {exc}")
+
+        def _on_copy_ai_prompt(self) -> None:
+            prompt = build_ai_coaching_prompt(
+                self._last_summary,
+                is_compact_v2=self._last_compact_v2,
+            )
+            try:
+                from kivy.core.clipboard import Clipboard
+
+                Clipboard.copy(prompt)
+                self.status_lbl.text = "Промпт для ИИ скопирован."
+                self._log("Промпт для ИИ скопирован в буфер обмена.")
+            except Exception as exc:
+                self._log(f"Не удалось скопировать промпт: {exc}")
+
         def _on_update_dicts(self) -> None:
             if self._is_busy():
+                self.status_lbl.text = "Дождитесь завершения текущей операции."
                 self._log("Дождитесь завершения текущей операции.")
                 return
-            self.start_btn.disabled = True
+            self._set_action_buttons(True, allow_cancel=False)
             self.status_lbl.text = "Обновление словарей фраз..."
             self._log("Обновление словарей фраз из Valve GitHub...")
 
             def _finish(status_msg: str, log_msg: str) -> None:
-                self.start_btn.disabled = False
+                self._set_action_buttons(False)
                 self.status_lbl.text = status_msg
                 self._log(log_msg)
 
@@ -506,30 +621,55 @@ def launch_mobile_app(initial_input: str = "") -> None:
             self._dict_worker = threading.Thread(target=_w, daemon=True)
             self._dict_worker.start()
 
+        def _tick_elapsed(self, _dt: float) -> None:
+            if self._started_at is not None and self._worker and self._worker.is_alive():
+                elapsed = int(time.monotonic() - self._started_at)
+                self.status_lbl.text = f"[{elapsed // 60:02d}:{elapsed % 60:02d}] {self._last_status_msg}"
+
+        def _stop_elapsed_timer(self) -> None:
+            if self._timer_ev is not None:
+                try:
+                    self._timer_ev.cancel()
+                except Exception:
+                    pass
+                self._timer_ev = None
+
         def _on_start(self) -> None:
             if self._is_busy():
+                self.status_lbl.text = "Дождитесь завершения текущей операции."
                 self._log("Дождитесь завершения текущей операции.")
                 return
             raw = self.input_box.text.strip()
             if not raw:
+                self.status_lbl.text = "Введите ID матча или выберите .dem файл."
                 self._log("Введите ID матча или выберите .dem файл.")
                 return
             out_dir = Path(self.out_box.text.strip() or str(self._resolve_initial_out_dir()))
             opts = self._build_export_options()
             delete_dem = self._switches["delete_dem"].active
+            prefs = load_user_settings()
+            prefs["last_out_dir"] = str(out_dir)
+            prefs["delete_dem"] = bool(delete_dem)
+            save_user_settings(prefs)
 
             self._cancel_event.clear()
             self._started_at = time.monotonic()
+            self._last_status_msg = "Подготовка..."
             self._last_output = None
+            self._last_summary = None
+            self._last_compact_v2 = bool(opts.ultra_compact_v2)
             self._last_share_uri = None
-            self.start_btn.disabled = True
-            self.cancel_btn.disabled = False
+            self._set_action_buttons(True, allow_cancel=True)
             self.share_btn.disabled = True
+            self.ai_prompt_btn.disabled = True
             self.progress.value = 0
+            self._stop_elapsed_timer()
+            self._timer_ev = Clock.schedule_interval(self._tick_elapsed, 1.0)
             self._log(f"Старт: {raw} (пресет {PRESET_LABELS[self._preset_id]})")
 
             def _progress(stage: str, pct: float | None, msg: str) -> None:
                 def _ui(*_a: Any, p: float | None = pct, m: str = msg) -> None:
+                    self._last_status_msg = m
                     elapsed = int(time.monotonic() - (self._started_at or time.monotonic()))
                     self.status_lbl.text = f"[{elapsed // 60:02d}:{elapsed % 60:02d}] {m}"
                     if p is not None:
@@ -566,12 +706,14 @@ def launch_mobile_app(initial_input: str = "") -> None:
             self._worker.start()
 
         def _on_done(self, summary: ExportSummary, share_uri: str | None = None) -> None:
+            self._stop_elapsed_timer()
             self.progress.value = 100
-            self.start_btn.disabled = False
-            self.cancel_btn.disabled = True
+            self._set_action_buttons(False)
             self._last_output = summary.output_path
+            self._last_summary = summary
             self._last_share_uri = share_uri
             self.share_btn.disabled = False
+            self.ai_prompt_btn.disabled = False
             self._refresh_cache_label()
             kb = summary.file_size_bytes / 1024
             self.status_lbl.text = f"Готово за {summary.total_seconds:.1f}с • {kb:.1f} КБ"
@@ -581,8 +723,9 @@ def launch_mobile_app(initial_input: str = "") -> None:
                 self._log(f"УСПЕХ: {summary.output_path} ({kb:.1f} КБ)")
 
         def _on_fail(self, msg: str) -> None:
-            self.start_btn.disabled = False
-            self.cancel_btn.disabled = True
+            self._stop_elapsed_timer()
+            self.progress.value = 0
+            self._set_action_buttons(False)
             self.status_lbl.text = msg
             self._log(msg)
 

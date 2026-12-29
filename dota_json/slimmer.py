@@ -12,7 +12,7 @@ from dota_json.analytics import (
     resolve_ping_type,
 )
 
-_KEEP_OBJECTIVE_TOKENS = ("tower", "rax", "fort", "roshan", "courier", "ward", "observer", "sentry")
+_KEEP_OBJECTIVE_TOKENS = ("tower", "rax", "barracks", "fort", "roshan", "tormentor", "miniboss", "shrine", "banner", "courier", "ward", "observer", "sentry")
 
 _NOISY_COMBAT_LOG_FIELDS = {
     "source",
@@ -437,7 +437,32 @@ def apply_slim_optimizations(payload: dict[str, Any], opts: Any) -> dict[str, An
             if isinstance(p.get("buybacks"), list):
                 p["buybacks"] = [[_pick_time(b, "game_time_str", "tick"), b.get("cost")] for b in p["buybacks"]]
             if isinstance(p.get("final_items"), dict):
-                p["final_items"] = [val for val in p["final_items"].values() if val]
+                fi = p["final_items"]
+                if any(str(k).isdigit() for k in fi.keys()):
+                    main_items: list[Any] = []
+                    backpack_items: list[Any] = []
+                    neutral_item: Any = None
+                    for k, val in fi.items():
+                        if not val:
+                            continue
+                        ks = str(k)
+                        if ks.isdigit():
+                            slot_i = int(ks)
+                            if 0 <= slot_i <= 5 or slot_i == 15:
+                                main_items.append(val)
+                            elif 6 <= slot_i <= 8:
+                                backpack_items.append(val)
+                            elif slot_i == 16:
+                                neutral_item = val
+                        else:
+                            main_items.append(val)
+                    p["final_items"] = main_items
+                    if backpack_items:
+                        p["backpack"] = backpack_items
+                    if neutral_item:
+                        p["neutral_item"] = neutral_item
+                else:
+                    p["final_items"] = [val for val in fi.values() if val]
 
         if opts.dedup_shared_data:
             if all_aligned:

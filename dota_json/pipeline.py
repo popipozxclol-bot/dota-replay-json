@@ -23,6 +23,17 @@ from dota_json.parser_engine import (
 )
 
 
+def _pick_unique_output_path(output_dir: Path, base_stem: str, compress_format: str) -> Path:
+    """Return a non-colliding JSON base path in ``output_dir`` accounting for .gz/.zst extension."""
+    ext = ".json.gz" if compress_format == "gzip" else ".json.zst" if compress_format == "zstd" else ".json"
+    candidate_stem = base_stem
+    suffix_idx = 1
+    while (output_dir / f"{candidate_stem}{ext}").exists():
+        candidate_stem = f"{base_stem}_{suffix_idx}"
+        suffix_idx += 1
+    return output_dir / f"{candidate_stem}.json"
+
+
 def process_replay(
     raw_input: str,
     *,
@@ -30,6 +41,7 @@ def process_replay(
     cache_dir: Path | None = None,
     options: ExportOptions | None = None,
     delete_dem_after: bool = False,
+    overwrite: bool = True,
     on_progress: ProgressCallback | None = None,
     is_cancelled: CancelCheck | None = None,
 ) -> ExportSummary:
@@ -61,8 +73,12 @@ def process_replay(
     parse_seconds = time.perf_counter() - t_parse0
 
     match_id = match.match_id or source.match_id or 0
-    filename = f"{match_id}.json" if match_id else f"{source.dem_path.stem}.json"
-    output_path = Path(output_dir) / filename
+    base_stem = f"{match_id}" if match_id else source.dem_path.stem
+    out_dir = Path(output_dir)
+    if overwrite:
+        output_path = out_dir / f"{base_stem}.json"
+    else:
+        output_path = _pick_unique_output_path(out_dir, base_stem, opts.compress_format)
 
     final_path, file_size = write_json_file(
         payload,

@@ -174,6 +174,34 @@ _SCHEMA_KEY_ALIASES: dict[str, str] = {
     "leaderboard_rank": "lb_rnk",
     "duration_s": "dur_s",
     "assists": "a",
+    "hero_kill_gold": "hk_g",
+    "creep_kill_gold": "ck_g",
+    "neutral_kill_gold": "nk_g",
+    "income_gold": "inc_g",
+    "building_gold": "bld_g",
+    "bounty_gold": "bnt_g",
+    "other_gold": "oth_g",
+    "shared_gold": "shr_g",
+    "spent_on_items": "sp_it",
+    "spent_on_consumables": "sp_con",
+    "spent_on_support": "sp_sup",
+    "spent_on_buybacks": "sp_bb",
+    "lost_to_death": "lost_d",
+    "gold_earned": "g_earn",
+    "xp_earned": "xp_earn",
+    "samples_count": "n_smp",
+    "dead_seconds": "dead_sec",
+    "dead_pct": "dead_p",
+    "full_hp_pct": "fhp_p",
+    "full_mana_pct": "fmn_p",
+    "near_fountain_pct": "fnt_p",
+    "neutral_item": "n_it",
+    "lifespan_s": "life_s",
+    "avg_obs_lifespan_s": "avg_life",
+    "obs_dewarded": "obs_dw",
+    "obs_expired": "obs_ex",
+    "tormentors": "torm",
+    "economy": "econ",
 }
 
 _ZERO_DROP_PLAYER_KEYS = frozenset(
@@ -359,10 +387,17 @@ def _convert_time_strings_in_place(obj: Any, parent_key: str = "") -> Any:
                 ]
                 for k, v in obj.items()
             }
-        return {
-            k: _convert_time_strings_in_place(v, k if isinstance(k, str) else "")
-            for k, v in obj.items()
-        }
+        has_time_s = "time_s" in obj and obj.get("time_s") is not None
+        out_d: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if k == "time_str":
+                if has_time_s:
+                    continue
+                if "t" not in obj:
+                    out_d["t"] = parse_time_str_to_sec(v)
+                    continue
+            out_d[k] = _convert_time_strings_in_place(v, k if isinstance(k, str) else "")
+        return out_d
     if isinstance(obj, list):
         if parent_key in _TIME_FIELD_KEYS:
             return [parse_time_str_to_sec(x) if isinstance(x, str) else _convert_time_strings_in_place(x, parent_key) for x in obj]
@@ -539,6 +574,7 @@ def apply_compact_v2(
                 hero_to_pid[h] = pid
 
     # 1. Per-player lossless compression: delta timeseries, flat grids, verified damage dedup, zero drop
+    dropped_zero_keys: set[str] = set()
     for p in players:
         if not isinstance(p, dict):
             continue
@@ -567,6 +603,7 @@ def apply_compact_v2(
         for zk in list(p.keys()):
             if zk in _ZERO_DROP_PLAYER_KEYS and (p[zk] == 0 or p[zk] is False):
                 p.pop(zk, None)
+                dropped_zero_keys.add(zk)
 
         for orig_k, delta_k in (
             ("times", "dt"),
@@ -669,7 +706,8 @@ def apply_compact_v2(
                     direct = bool(ev.get("direct"))
                     tgt = hero_to_pid.get(str(ev.get("target")), ev.get("target")) if ev.get("target") is not None else None
                     reg = ev.get("region") or ""
-                flags = ("w" if src == "wheel" else src) + ("d" if direct else "")
+                src_short = {"wheel": "w", "warning": "W", "system": "S"}.get(src, src)
+                flags = src_short + ("d" if direct else "")
                 row: list[Any] = [
                     parse_time_str_to_sec(t_raw),
                     pid_or_hero,
@@ -763,7 +801,7 @@ def apply_compact_v2(
 
     # 5. Replace repeated hero names with player_id 0..9 across event sections (without mutating chat text)
     if hero_to_pid:
-        for sec in ("fights", "wards", "runes", "key_events", "vision_modifiers", "smoke_events", "courier_deaths", "neutral_item_finds", "disconnects", "analysis", "towers", "barracks"):
+        for sec in ("fights", "wards", "runes", "key_events", "vision_modifiers", "smoke_events", "courier_deaths", "neutral_item_finds", "disconnects", "analysis", "towers", "barracks", "roshans", "tormentors", "aegis_events", "shrines"):
             if sec in payload:
                 payload[sec] = _replace_heroes_with_pid(payload[sec], hero_to_pid)
         if isinstance(payload.get("chat"), list):
@@ -771,7 +809,7 @@ def apply_compact_v2(
                 if isinstance(ch, list) and len(ch) >= 2 and isinstance(ch[1], str):
                     ch[1] = hero_to_pid.get(ch[1], ch[1])
         if isinstance(payload.get("summary"), dict):
-            for sk in ("first_blood", "roshans", "tormentors"):
+            for sk in ("first_blood", "roshans", "tormentors", "aegis_events"):
                 if sk in payload["summary"] and payload["summary"][sk] is not None:
                     payload["summary"][sk] = _replace_heroes_with_pid(payload["summary"][sk], hero_to_pid)
         if isinstance(ue, dict):
@@ -840,6 +878,8 @@ def apply_compact_v2(
     if schemas_used:
         v2_meta["schemas"] = schemas_used
     v2_meta["k"] = used_aliases
+    if dropped_zero_keys:
+        v2_meta["zd"] = sorted(dropped_zero_keys)
     if str_table:
         v2_meta["s"] = str_table
 

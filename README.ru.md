@@ -3,7 +3,8 @@
 [🇺🇸 English version (README.md)](README.md)
 
 [![Build Android APK](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml/badge.svg)](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml)
-[![Release v1.0](https://img.shields.io/github/v/release/popipozxclol-bot/dota-replay-json?label=Release)](https://github.com/popipozxclol-bot/dota-replay-json/releases)
+[![CI Tests](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/ci.yml/badge.svg)](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/popipozxclol-bot/dota-replay-json?include_prereleases&label=Release)](https://github.com/popipozxclol-bot/dota-replay-json/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Инструмент для **Windows (`.exe` / Desktop GUI / CLI)** и **Android (`.apk`, Kivy / Buildozer)**: по **ID матча Dota 2**, ссылке OpenDota / Dotabuff / Stratz или локальному файлу `.dem` / `.dem.bz2` / `.dem.zst` скачивает реплей, разбирает Source 2 пакеты через `gem-dota`, рассчитывает боевую и экономическую аналитику и сохраняет компактный self-describing JSON (**~150–220 КБ**, lossless `compact_v2`) для разбора нейросетью (ChatGPT / Claude / Gemini) или скриптами.
@@ -13,7 +14,7 @@
 | Формат | Размер |
 |---|---|
 | Сырой `.dem` реплей | `45 467 117` байт (`43.4 МБ`) |
-| **Пресет `Min-Max` (`compact_v2`, по умолчанию)** | **`160 085` байт (`156.3 КБ`)** |
+| **Пресет `Min-Max` (`compact_v2`, по умолчанию)** | **`222 962` байта (`217.7 КБ`)** |
 | **Пресет `Минимум` (`--min`)** | **`104 044` байт (`101.6 КБ`)** |
 
 👉 Посмотреть готовый файл прямо в репозитории: [`samples/9165565247.json`](samples/9165565247.json)
@@ -47,9 +48,11 @@
 
 ## Декодирование `compact_v2` на Python
 
-Если для своих скриптов или ботов нужны обычные длинные ключи и развёрнутые массивы — в репозитории лежит готовый декодер без внешних зависимостей [`examples/decode_v2.py`](examples/decode_v2.py):
+Если для своих скриптов или ботов нужны обычные длинные ключи и развёрнутые массивы — в репозитории лежит полный round-trip декодер [`dota_json/decoder.py`](dota_json/decoder.py) / [`examples/decode_v2.py`](examples/decode_v2.py) (и встроенная кнопка **«Декодировать v2...»** в GUI / флаг `--decode`):
 
 ```powershell
+.\.venv\Scripts\python.exe app.py --decode samples/9165565247.json
+# или автономно без установки пакета:
 python examples/decode_v2.py samples/9165565247.json
 ```
 

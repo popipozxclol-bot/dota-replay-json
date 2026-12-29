@@ -4,8 +4,8 @@ package.name = dotareplayjson
 package.domain = org.dotareplay
 source.dir = .
 source.include_exts = py,json,kv,ttf,txt
-source.exclude_dirs = .venv,replays_cache,__pycache__,.git,.github,bin,.buildozer,android
-version = 0.2.2
+source.exclude_dirs = .venv,replays_cache,__pycache__,.git,.github,bin,.buildozer,android,samples,docs,examples,build,dist,release_assets,tests
+version = 1.1.0
 
 # zstandard compiled via local recipe (android/recipes/zstandard -> ./recipes/zstandard)
 p4a.local_recipes = ./recipes

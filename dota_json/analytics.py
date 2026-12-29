@@ -277,6 +277,14 @@ _NON_BUILD_ABILITIES = frozenset(
         "plus_high_five",
     }
 )
+_SUB_ABILITY_SUFFIXES: tuple[str, ...] = (
+    "_stop",
+    "_cancel",
+    "_return",
+    "_deactivate",
+    "_release",
+    "_ally",
+)
 
 
 def clean_team_name(name: str | None, fallback: str) -> str:
@@ -328,18 +336,32 @@ def resolve_first_blood(match: ParsedMatch) -> tuple[int | None, dict[str, Any] 
     return fb_time, fb_info
 
 
+def _is_linked_sub_ability(ability_name: str, snap: dict[str, int], prev_levels: dict[str, int]) -> bool:
+    for sfx in _SUB_ABILITY_SUFFIXES:
+        if ability_name.endswith(sfx):
+            base = ability_name[: -len(sfx)]
+            if base in snap or base in prev_levels:
+                return True
+    return False
+
+
 def extract_ability_build(match: ParsedMatch, player_idx: int) -> list[dict[str, Any]]:
     """Extract chronological ability & talent upgrades from ``_ability_snapshots``."""
     player = match.players[player_idx]
     prev_levels: dict[str, int] = {}
     upgrades: list[dict[str, Any]] = []
+    seen_upgrades: set[tuple[int, str, int]] = set()
     for tick, snap in getattr(player, "_ability_snapshots", []) or []:
         for ability_name, lvl in snap.items():
-            if ability_name in _NON_BUILD_ABILITIES:
+            if ability_name in _NON_BUILD_ABILITIES or _is_linked_sub_ability(ability_name, snap, prev_levels):
                 continue
             old_lvl = prev_levels.get(ability_name, 0)
             if lvl > old_lvl:
                 for step_lvl in range(old_lvl + 1, lvl + 1):
+                    sig = (int(tick), ability_name, step_lvl)
+                    if sig in seen_upgrades:
+                        continue
+                    seen_upgrades.add(sig)
                     gs = tick_to_game_seconds(match, tick)
                     upgrades.append(
                         {
@@ -626,8 +648,11 @@ def compute_vision_summary(match: ParsedMatch) -> dict[str, Any]:
             "sen_placed": p.sen_placed,
             "observer_kills": p.observer_kills,
             "sentry_kills": p.sentry_kills,
+            "obs_dewarded": 0,
+            "obs_expired": 0,
             "total_enemies_spotted": 0,
         }
+    lifespans_by_pid: dict[int, list[int]] = {pid: [] for pid in by_player}
 
     for w in match.wards:
         if getattr(w, "ward_type", "") != "observer":
@@ -638,24 +663,37 @@ def compute_vision_summary(match: ParsedMatch) -> dict[str, Any]:
         if end_tick is None:
             end_tick = w.expires_tick
         expired_gs = tick_to_game_seconds(match, end_tick) if end_tick is not None else None
-        obs_details.append(
-            {
-                "player_id": w.player_id,
-                "placer": w.placer,
-                "team": "Radiant" if w.team == 2 else "Dire" if w.team == 3 else str(w.team),
-                "placed_time_s": placed_gs,
-                "placed_time_str": format_seconds(placed_gs),
-                "expired_time_s": expired_gs,
-                "expired_time_str": format_seconds(expired_gs),
-                "x": round(w.x, 1),
-                "y": round(w.y, 1),
-                "region": gem.region_of(w.x, w.y),
-                "killed_by": w.killer or None,
-                "enemies_spotted": impact,
-            }
-        )
+        lifespan_s = max(0, int(expired_gs - placed_gs)) if (placed_gs is not None and expired_gs is not None) else None
+        w_row: dict[str, Any] = {
+            "player_id": w.player_id,
+            "placer": w.placer,
+            "team": "Radiant" if w.team == 2 else "Dire" if w.team == 3 else str(w.team),
+            "placed_time_s": placed_gs,
+            "placed_time_str": format_seconds(placed_gs),
+            "expired_time_s": expired_gs,
+            "expired_time_str": format_seconds(expired_gs),
+            "x": round(w.x, 1),
+            "y": round(w.y, 1),
+            "region": gem.region_of(w.x, w.y),
+            "killed_by": w.killer or None,
+            "enemies_spotted": impact,
+        }
+        if lifespan_s is not None:
+            w_row["lifespan_s"] = lifespan_s
+        obs_details.append(w_row)
         if w.player_id in by_player:
             by_player[w.player_id]["total_enemies_spotted"] += impact
+            if w.killer:
+                by_player[w.player_id]["obs_dewarded"] += 1
+            elif expired_gs is not None:
+                by_player[w.player_id]["obs_expired"] += 1
+            if lifespan_s is not None:
+                lifespans_by_pid[w.player_id].append(lifespan_s)
+
+    for pid, row in by_player.items():
+        ls_list = lifespans_by_pid.get(pid) or []
+        if ls_list:
+            row["avg_obs_lifespan_s"] = round(sum(ls_list) / len(ls_list), 1)
 
     return {
         "players": list(by_player.values()),
@@ -690,10 +728,11 @@ def compute_uptime_stats(match: ParsedMatch) -> list[dict[str, Any]]:
                     full_hp_samples += 1
                 if mmana > 0 and mana / mmana >= 0.95:
                     full_mana_samples += 1
-            if i < len(p.position_log):
-                _, px, py = p.position_log[i]
-                if math.hypot(px - fountain[0], py - fountain[1]) <= 1200.0:
-                    fountain_samples += 1
+        pos_log = p.position_log or []
+        for _, px, py in pos_log:
+            if math.hypot(px - fountain[0], py - fountain[1]) <= 1200.0:
+                fountain_samples += 1
+        pos_denom = len(pos_log) if pos_log else n
 
         out.append(
             {
@@ -705,7 +744,7 @@ def compute_uptime_stats(match: ParsedMatch) -> list[dict[str, Any]]:
                 "dead_pct": round(dead_samples * 100.0 / n, 1),
                 "full_hp_pct": round(full_hp_samples * 100.0 / n, 1),
                 "full_mana_pct": round(full_mana_samples * 100.0 / n, 1),
-                "near_fountain_pct": round(fountain_samples * 100.0 / n, 1),
+                "near_fountain_pct": round(fountain_samples * 100.0 / pos_denom, 1),
             }
         )
     return out
@@ -736,16 +775,19 @@ def compute_phase_breakdown(match: ParsedMatch) -> list[dict[str, Any]]:
     phase_dmg: dict[int, list[int]] = {pid: [0] * num_phases for pid in hero_to_pid.values()}
     phase_heal: dict[int, list[int]] = {pid: [0] * num_phases for pid in hero_to_pid.values()}
 
-    # Compute hero_damage and hero_healing directly from combat_log using the same
-    # enemy-only / non-illusion / non-self rules as summary totals.
+    # Compute hero_damage and hero_healing directly from combat_log (including player-owned summons/wards),
+    # then reconcile final phase residual against GC hero_damage/hero_healing totals.
     for entry in getattr(match, "combat_log", None) or []:
         if not getattr(entry, "target_is_hero", False) or getattr(entry, "target_is_illusion", False):
             continue
         ltype = str(getattr(entry, "log_type", ""))
         if ltype not in ("DAMAGE", "HEAL"):
             continue
-        src_name = getattr(entry, "damage_source_name", "") or getattr(entry, "attacker_name", "") or ""
-        src_pid = hero_to_pid.get(src_name)
+        src_pid = _resolve_combat_source_slot(
+            getattr(entry, "damage_source_name", "") or "",
+            getattr(entry, "attacker_name", "") or "",
+            hero_to_pid,
+        )
         tgt_name = getattr(entry, "target_name", "") or ""
         tgt_pid = hero_to_pid.get(tgt_name)
         if src_pid is None or tgt_pid is None:
@@ -761,7 +803,7 @@ def compute_phase_breakdown(match: ParsedMatch) -> list[dict[str, Any]]:
             if pid_to_team.get(src_pid) != pid_to_team.get(tgt_pid):
                 phase_dmg[src_pid][pidx] += val
         elif ltype == "HEAL":
-            if tgt_name != src_name and pid_to_team.get(src_pid) == pid_to_team.get(tgt_pid):
+            if tgt_pid != src_pid and pid_to_team.get(src_pid) == pid_to_team.get(tgt_pid):
                 phase_heal[src_pid][pidx] += val
 
     out = []
@@ -825,12 +867,22 @@ def compute_phase_breakdown(match: ParsedMatch) -> list[dict[str, Any]]:
                 and start_s <= (k.game_time_s if k.game_time_s is not None else 0) < end_s
             )
 
-            dmg_val = phase_dmg[p.player_id][pidx] if getattr(match, "combat_log", None) else int(
-                _at(p.total_hero_damage_t_min, actual_end) - (0 if is_first else _at(p.total_hero_damage_t_min, start_m))
-            )
-            heal_val = phase_heal[p.player_id][pidx] if getattr(match, "combat_log", None) else int(
-                _at(p.total_hero_healing_t_min, actual_end) - (0 if is_first else _at(p.total_hero_healing_t_min, start_m))
-            )
+            has_cl = bool(getattr(match, "combat_log", None))
+            if has_cl:
+                dmg_val = phase_dmg[p.player_id][pidx]
+                heal_val = phase_heal[p.player_id][pidx]
+                if is_last:
+                    gc_dmg = int(getattr(p, "hero_damage", 0) or 0)
+                    cl_dmg_sum = sum(phase_dmg[p.player_id])
+                    if gc_dmg > cl_dmg_sum:
+                        dmg_val += gc_dmg - cl_dmg_sum
+                    gc_heal = int(getattr(p, "hero_healing", 0) or 0)
+                    cl_heal_sum = sum(phase_heal[p.player_id])
+                    if gc_heal > cl_heal_sum:
+                        heal_val += gc_heal - cl_heal_sum
+            else:
+                dmg_val = int(_at(p.total_hero_damage_t_min, actual_end) - (0 if is_first else _at(p.total_hero_damage_t_min, start_m)))
+                heal_val = int(_at(p.total_hero_healing_t_min, actual_end) - (0 if is_first else _at(p.total_hero_healing_t_min, start_m)))
 
             player_phases[label] = {
                 "minutes": int(mins) if float(mins).is_integer() else mins,
@@ -927,8 +979,98 @@ def build_match_summary(match: ParsedMatch) -> dict[str, Any]:
             }
         )
 
+    tormentors = []
+    for t_ev in getattr(match, "tormentors", None) or []:
+        t_tk = _obj_field(t_ev, "tick")
+        if isinstance(t_tk, int):
+            t_gs = tick_to_game_seconds(match, t_tk)
+            tormentors.append(
+                {
+                    "time_str": format_seconds(t_gs),
+                    "killer": _obj_field(t_ev, "killer") or "unknown",
+                    "killer_team": "Radiant" if _obj_field(t_ev, "killer_player_id") in (0, 1, 2, 3, 4) else (
+                        "Dire" if _obj_field(t_ev, "killer_player_id") in (5, 6, 7, 8, 9) else None
+                    ),
+                }
+            )
+
+    aegis_events = []
+    for a_ev in getattr(match, "aegis_events", None) or []:
+        a_tk = _obj_field(a_ev, "tick")
+        if isinstance(a_tk, int):
+            a_gs = tick_to_game_seconds(match, a_tk)
+            a_pid = _obj_field(a_ev, "player_id")
+            a_hero = id_to_hero.get(a_pid) if isinstance(a_pid, int) else None
+            aegis_events.append(
+                {
+                    "time_str": format_seconds(a_gs),
+                    "action": _obj_field(a_ev, "event_type") or "pickup",
+                    "hero": a_hero or (f"player_{a_pid}" if a_pid is not None else None),
+                }
+            )
+
+    # Team net worth advantage digest from per-minute net_worth_t_min
+    economy_summary: dict[str, Any] = {}
+    nw_len = max((len(getattr(p, "net_worth_t_min", None) or []) for p in match.players if p.hero_name), default=0)
+    if nw_len > 1:
+        nw_adv_arr: list[int] = []
+        for m_idx in range(nw_len):
+            rad_nw = sum(
+                int(p.net_worth_t_min[m_idx])
+                for p in match.players
+                if p.hero_name and p.team == 2 and m_idx < len(getattr(p, "net_worth_t_min", None) or [])
+            )
+            dire_nw = sum(
+                int(p.net_worth_t_min[m_idx])
+                for p in match.players
+                if p.hero_name and p.team == 3 and m_idx < len(getattr(p, "net_worth_t_min", None) or [])
+            )
+            nw_adv_arr.append(rad_nw - dire_nw)
+        for m_mark in (10, 20, 30, 40):
+            if m_mark < len(nw_adv_arr):
+                economy_summary[f"nw_adv_{m_mark}"] = nw_adv_arr[m_mark]
+        max_r_m = max(range(len(nw_adv_arr)), key=lambda i: nw_adv_arr[i])
+        max_d_m = min(range(len(nw_adv_arr)), key=lambda i: nw_adv_arr[i])
+        if nw_adv_arr[max_r_m] > 0:
+            economy_summary["max_rad_lead"] = [max_r_m, nw_adv_arr[max_r_m]]
+        if nw_adv_arr[max_d_m] < 0:
+            economy_summary["max_dire_lead"] = [max_d_m, nw_adv_arr[max_d_m]]
+        # Biggest 5-minute swing (net worth shift)
+        if len(nw_adv_arr) >= 6:
+            best_swing = (0, 0, 0)
+            for i in range(len(nw_adv_arr)):
+                j_lim = min(len(nw_adv_arr), i + 6)
+                for j in range(i + 1, j_lim):
+                    d = nw_adv_arr[j] - nw_adv_arr[i]
+                    if abs(d) > abs(best_swing[2]):
+                        best_swing = (i, j, d)
+            if abs(best_swing[2]) >= 2000:
+                economy_summary["biggest_swing"] = [best_swing[0], best_swing[1], best_swing[2]]
+
+    # Physical lane matchup totals (top/mid/bot Radiant vs Dire at 10m)
+    lanes_summary: dict[str, Any] = {}
+    for ln_id, ln_name in ((3, "top"), (2, "mid"), (1, "bot")):
+        rad_lp = [p for p in match.players if p.hero_name and p.team == 2 and p.lane == ln_id]
+        dire_lp = [p for p in match.players if p.hero_name and p.team == 3 and p.lane == ln_id]
+        if rad_lp or dire_lp:
+            rg = sum(int(getattr(p, "lane_total_gold", 0) or 0) for p in rad_lp)
+            dg = sum(int(getattr(p, "lane_total_gold", 0) or 0) for p in dire_lp)
+            rx = sum(int(getattr(p, "lane_total_xp", 0) or 0) for p in rad_lp)
+            dx = sum(int(getattr(p, "lane_total_xp", 0) or 0) for p in dire_lp)
+            rcs = sum(int(getattr(p, "lane_last_hits", 0) or 0) for p in rad_lp)
+            dcs = sum(int(getattr(p, "lane_last_hits", 0) or 0) for p in dire_lp)
+            gd = rg - dg
+            lanes_summary[ln_name] = {
+                "rad_g": rg,
+                "dire_g": dg,
+                "g_diff": gd,
+                "xp_diff": rx - dx,
+                "cs_diff": rcs - dcs,
+                "winner": "Radiant" if gd >= 300 else ("Dire" if gd <= -300 else "Even"),
+            }
+
     fb_time, fb_info = resolve_first_blood(match)
-    return {
+    out_summary: dict[str, Any] = {
         "match_id": match.match_id,
         "winner": "Radiant" if match.radiant_win is True else "Dire" if match.radiant_win is False else "Unknown",
         "duration_s": dur,
@@ -944,6 +1086,15 @@ def build_match_summary(match: ParsedMatch) -> dict[str, Any]:
         "roshans": roshans,
         "major_fights": major_fights,
     }
+    if economy_summary:
+        out_summary["economy"] = economy_summary
+    if lanes_summary:
+        out_summary["lanes"] = lanes_summary
+    if tormentors:
+        out_summary["tormentors"] = tormentors
+    if aegis_events:
+        out_summary["aegis_events"] = aegis_events
+    return out_summary
 
 
 @lru_cache(maxsize=1)
@@ -1031,10 +1182,14 @@ def recompute_stuns_dealt(match: ParsedMatch) -> dict[int, float]:
         if (
             getattr(entry, "stun_duration", 0) > 0
             and str(getattr(entry, "log_type", "")) == "MODIFIER_REMOVE"
-            and getattr(entry, "attacker_is_hero", False)
             and getattr(entry, "target_is_hero", False)
+            and not getattr(entry, "target_is_illusion", False)
         ):
-            atk_pid = hero_to_pid.get(getattr(entry, "attacker_name", ""))
+            atk_pid = _resolve_combat_source_slot(
+                getattr(entry, "damage_source_name", "") or "",
+                getattr(entry, "attacker_name", "") or "",
+                hero_to_pid,
+            )
             tgt_pid = hero_to_pid.get(getattr(entry, "target_name", ""))
             if atk_pid is not None and tgt_pid is not None and pid_to_team.get(atk_pid) != pid_to_team.get(tgt_pid):
                 totals[atk_pid] += float(entry.stun_duration)
@@ -1901,6 +2056,7 @@ def build_key_events(match: ParsedMatch) -> list[list[Any]]:
     fb_victim = (fb_info or {}).get("victim") if fb_info else None
     first_blood_added = False
     last_item_tick: dict[tuple[str, str], int] = {}
+    last_wisdom_tick: dict[str, int] = {}
     for e in getattr(match, "combat_log", None) or []:
         if cutoff is not None and e.tick > cutoff:
             continue
@@ -1943,6 +2099,10 @@ def build_key_events(match: ParsedMatch) -> list[list[Any]]:
             val = int(e.value or 0)
             if actor and (val in (5, 7, 9, 10) or (val >= 15 and val % 5 == 0)):
                 _add(e.tick, [t_str, "killstreak", actor, val])
+        elif lt == "XP" and e.target_is_hero and not e.target_is_illusion and int(getattr(e, "xp_reason", 0) or 0) == 4:
+            if tgt and (tgt not in last_wisdom_tick or abs(e.tick - last_wisdom_tick[tgt]) > 150):
+                last_wisdom_tick[tgt] = e.tick
+                _add(e.tick, [t_str, "wisdom_shrine", tgt])
         elif lt == "ITEM" and e.attacker_is_hero and not e.attacker_is_illusion:
             short_item = inf.removeprefix("item_")
             if atk and short_item in _KEY_TACTICAL_ITEMS:

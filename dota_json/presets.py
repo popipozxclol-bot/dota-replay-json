@@ -10,17 +10,17 @@ from dota_json.parser_engine import ExportOptions
 PRESET_LABELS: dict[str, str] = {
     "max": "Максимум (всё)",
     "minmax": "Min-Max (стандарт)",
-    "min": "Минимум (~150 КБ)",
+    "min": "Минимум (~100–140 КБ)",
 }
 
 PRESET_DESCRIPTIONS: dict[str, str] = {
     "max": "Все данные без сжатия: полный combat_log, графики 1с, видимость, таймлайны боёв и вся конкретика.",
     "minmax": (
-        "Базовый стандарт (~200–250 КБ): адаптивный шаг + Variant B lossless v2 (delta-ряды, "
+        "Базовый стандарт (~150–220 КБ): адаптивный шаг + Variant B lossless v2 (delta-ряды, "
         "таблицы, короткие ключи и таблица строк), ранги, тиры, фраги в драках и вся конкретика."
     ),
     "min": (
-        "Сверхлёгкий режим (~150 КБ): summary, match_profile, бои с фрагами, ключевые события, "
+        "Сверхлёгкий режим (~100–140 КБ): summary, match_profile, бои с фрагами, ключевые события, "
         "лайнинг, тайминги предметов и ХП/мана без позиций, пингов и лишних таблиц."
     ),
 }
@@ -241,3 +241,60 @@ def build_preset_options(preset_id: str = "minmax", **overrides: Any) -> ExportO
     if overrides:
         opts = replace(opts, **overrides)
     return opts
+
+
+def build_ai_coaching_prompt(
+    summary: Any = None,
+    *,
+    hero_name: str | None = None,
+    json_filename: str | None = None,
+    is_compact_v2: bool = True,
+) -> str:
+    """Build a structured LLM coaching prompt referencing a real exported match JSON."""
+    match_id = getattr(summary, "match_id", None) if summary is not None else None
+    out_path = getattr(summary, "output_path", None) if summary is not None else None
+    fname = json_filename or (out_path.name if out_path is not None else (f"{match_id}.json" if match_id else "<match_id>.json"))
+    dur_s = int(getattr(summary, "duration_s", 0) or 0) if summary is not None else 0
+    dur_str = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s > 0 else "—"
+
+    hero_line = (
+        f"Фокус разбора — мой герой: **{hero_name}** (найди его в `players` и сопоставь с остальными игроками)."
+        if hero_name and hero_name != "Все игроки (общий разбор)"
+        else "Разбери ключевых героев обеих команд, драфт, темп игры и главные причины победы/поражения."
+    )
+
+    v2_note = (
+        "- Если в корне файла есть ключ `_v2`, это lossless-схема **Variant B (compact_v2)**: "
+        "`_v2.s` — таблица частых строк (`$0`, `$1`, ...), `_v2.k` — карта коротких ключей, "
+        "`_v2.h` — карта сокращений имён героев (`0..9`), `_v2.schemas` — легенда кортежей, "
+        "`_v2.zd` — список bool/zero-полей, опущенных при нуле.\n"
+        if is_compact_v2
+        else ""
+    )
+
+    match_header = (
+        f"Матч ID: `{match_id}` | Длительность: `{dur_str}` | Файл: `{fname}`\n"
+        if match_id
+        else f"Прикреплённый файл: `{fname}`\n"
+    )
+
+    return (
+        f"Ты — профессиональный аналитик и тренер по Dota 2 (8000+ MMR). "
+        f"Проанализируй прикреплённый JSON-файл реплея Dota 2 (`{fname}`).\n\n"
+        f"{match_header}"
+        f"{hero_line}\n\n"
+        f"Подсказки по структуре JSON:\n"
+        f"{v2_note}"
+        f"- `summary`: итог матча, пики/драфт, `economy` (пики преимущества Radiant/Dire и крупнейший камбэк), "
+        f"`lanes` (исход линий top/mid/bot), Рошаны/Терзатели/Аегисы.\n"
+        f"- `players` и `advanced_analytics`: экономика (`gold_ledger`, `net_worth_t` / `nw_t`), раскачка (`ability_build`), "
+        f"`key_item_timings`, `laning_summary`, `vision_summary`, `phase_breakdown`, `uptime_stats`.\n"
+        f"- `analysis` / `fights` / `key_events`: таймлайны смоков, драк (с хронологией фрагов и байбеков) и ключевых объективов.\n\n"
+        f"Что мне нужно от разбора:\n"
+        f"1. **Общая картина и драфт**: у кого был сильнее драфт/лейнинг и где сломалась игра (конкретные минуты и переломы нетворса).\n"
+        f"2. **Лейнинг (0–10 мин)**: крипы, денаи, ключевые ошибки на линии и ранние ротации.\n"
+        f"3. **Предметы и билд**: оценка выбора артефактов, их таймингов и порядка прокачки скиллов/талантов.\n"
+        f"4. **Драки, вижен и карта**: позиционка, участие в тимфайтах, эффективность вардов (обзоры/деварды), смоки, Рошан и Терзатель.\n"
+        f"5. **Топ-3 конкретных точки роста** с точными таймкодами из файла.\n"
+        f"Опирайся строго на числа и таймкоды из JSON; ничего не выдумывай."
+    )

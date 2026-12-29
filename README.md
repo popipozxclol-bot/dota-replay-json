@@ -3,7 +3,8 @@
 [🇷🇺 Русская версия (README.ru.md)](README.ru.md)
 
 [![Build Android APK](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml/badge.svg)](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/build-android-apk.yml)
-[![Release v1.0](https://img.shields.io/github/v/release/popipozxclol-bot/dota-replay-json?label=Release)](https://github.com/popipozxclol-bot/dota-replay-json/releases)
+[![CI Tests](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/ci.yml/badge.svg)](https://github.com/popipozxclol-bot/dota-replay-json/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/popipozxclol-bot/dota-replay-json?include_prereleases&label=Release)](https://github.com/popipozxclol-bot/dota-replay-json/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Turn any **Dota 2 Match ID**, OpenDota / Dotabuff / Stratz URL, or local `.dem` / `.dem.bz2` / `.dem.zst` replay into a **compact, lossless, self-describing JSON (~150–220 KB)** built for **AI coaching (ChatGPT / Claude / Gemini)** and analytics scripts.
@@ -21,7 +22,7 @@ Using adaptive sampling + lossless **`compact_v2`** encoding, DotaReplayJSON shr
 | Benchmark (`9165565247`, 20:02 match) | Size |
 |---|---|
 | Raw `.dem` replay | `45,467,117 B` (`43.4 MB`) |
-| **`Min-Max` preset (`compact_v2`, default)** | **`160,085 B` (`156.3 KB`)** |
+| **`Min-Max` preset (`compact_v2`, default)** | **`222,962 B` (`217.7 KB`)** |
 | **`Min` preset (`--min`, ultra-light)** | **`104,044 B` (`101.6 KB`)** |
 
 👉 Inspect a real exported file directly in this repo: [`samples/9165565247.json`](samples/9165565247.json)
@@ -114,7 +115,7 @@ Or double-click [`DotaReplayJSON.bat`](DotaReplayJSON.bat).
 - `--interval {1,5,10,30,60}` — fixed sampling interval (disables adaptive sampling)
 - `--no-compact-v2`, `--no-adaptive-series`, `--no-grid`, `--no-delta-pos`, `--no-slim-fights`, `--no-compact-tuples`, `--no-dedup` — disable individual optimization stages
 - `--no-fight-kills`, `--no-minute-milestones`, `--no-player-breakdowns`, `--no-key-events`, `--no-match-profile`, `--no-ranks`, `--no-vision-summary` — toggle specific analytical blocks (paired positive flags work on `--min`)
-- `--compress {none,gzip,zstd}`, `--out <dir>`, `--pretty`, `--delete-dem`, `--update-dict`, `--gui`
+- `--compress {none,gzip,zstd}`, `--out <dir>`, `--pretty`, `--no-overwrite`, `--delete-dem`, `--ai-prompt`, `--decode <json>`, `--update-dict`, `--version`, `--gui`
 
 ### Build Windows `.exe`
 
@@ -144,11 +145,11 @@ The mobile UI ([`dota_json/mobile_gui.py`](dota_json/mobile_gui.py), entry point
 - [`dota_json/analytics.py`](dota_json/analytics.py) — Fights, vision, pregame, player profiles & key events analytics
 - [`dota_json/adaptive.py`](dota_json/adaptive.py) — Adaptive time-series sampling, RDP & combat-log filtering
 - [`dota_json/slimmer.py`](dota_json/slimmer.py) & [`dota_json/compact_v2.py`](dota_json/compact_v2.py) — Tuple & Variant B `compact_v2` lossless compression
+- [`dota_json/decoder.py`](dota_json/decoder.py) & [`examples/decode_v2.py`](examples/decode_v2.py) — Lossless round-trip `compact_v2` decoder (`--decode` / GUI button)
 - [`dota_json/fetcher.py`](dota_json/fetcher.py) — Valve CDN replay downloader & OpenDota profile rank fetcher
 - [`dota_json/dict_updater.py`](dota_json/dict_updater.py) — Valve / OpenDota chat-wheel & ability dictionary updater
-- [`dota_json/presets.py`](dota_json/presets.py) — Unified `Min-Max`, `Max`, `Min` presets
-- [`examples/decode_v2.py`](examples/decode_v2.py) — Standalone zero-dependency `compact_v2` decoder
-- [`samples/9165565247.json`](samples/9165565247.json) — Real match sample exported with `Min-Max` (`156.3 KB`)
+- [`dota_json/presets.py`](dota_json/presets.py) — Unified `Min-Max`, `Max`, `Min` presets & AI prompt generator
+- [`samples/9165565247.json`](samples/9165565247.json) — Real match sample exported with `Min-Max` (`217.7 KB`)
 
 ## License
 

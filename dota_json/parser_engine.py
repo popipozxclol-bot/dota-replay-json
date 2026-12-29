@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import gzip
 import json
+import os
 import struct
 import time
 from dataclasses import dataclass
@@ -1102,7 +1103,7 @@ def write_json_file(
     if on_progress:
         on_progress("write", None, f"Запись файла в {final_path}...")
 
-    tmp_path = final_path.with_suffix(final_path.suffix + ".tmp")
+    tmp_path = final_path.with_name(f".{final_path.name}.{os.getpid()}.tmp")
 
     try:
         if orjson is not None:

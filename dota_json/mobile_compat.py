@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 
 def is_android() -> bool:
@@ -13,6 +16,35 @@ def is_android() -> bool:
     return "ANDROID_ARGUMENT" in os.environ or "ANDROID_PRIVATE" in os.environ or hasattr(
         sys, "getandroidapilevel"
     )
+
+
+def _windows_known_downloads_dir() -> Path | None:
+    """Resolve Windows Known Folder Downloads path (handles OneDrive/custom redirection)."""
+    if os.name != "nt":
+        return None
+    try:
+        import uuid
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        fid = _GUID.from_buffer_copy(uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le)
+        p_path = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(p_path))
+        try:
+            if hr == 0 and p_path.value:
+                return Path(p_path.value)
+        finally:
+            if p_path.value:
+                ctypes.windll.ole32.CoTaskMemFree(p_path)
+    except Exception:
+        pass
+    return None
 
 
 def get_default_downloads_dir() -> Path:
@@ -29,12 +61,10 @@ def get_default_downloads_dir() -> Path:
         priv_dir = Path(os.environ.get("ANDROID_PRIVATE") or Path.home()) / "exports"
         priv_dir.mkdir(parents=True, exist_ok=True)
         return priv_dir
-    home_dl = Path.home() / "Downloads"
-    if home_dl.exists():
-        return home_dl
-    if os.name == "nt" and Path(r"C:\Users\хз\Downloads").exists():
-        return Path(r"C:\Users\хз\Downloads")
-    return home_dl
+    win_dl = _windows_known_downloads_dir()
+    if win_dl is not None and win_dl.exists():
+        return win_dl
+    return Path.home() / "Downloads"
 
 
 def _is_dir_writable(path: Path) -> bool:
@@ -108,6 +138,42 @@ def resolve_data_file(filename: str) -> Path:
     return Path(__file__).resolve().parent / "data" / filename
 
 
+def get_settings_path() -> Path:
+    """Return portable persistent ``settings.json`` path across Android, PyInstaller EXE, and desktop."""
+    if is_android():
+        base = Path(os.environ.get("ANDROID_PRIVATE") or Path.home())
+    elif getattr(sys, "frozen", False):
+        base = _get_frozen_app_dir()
+    else:
+        base = Path.home() / ".config" / "dota_replay_json"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "settings.json"
+
+
+def load_user_settings() -> dict[str, Any]:
+    """Load persisted UI settings and recent match history cleanly."""
+    path = get_settings_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_user_settings(settings: dict[str, Any]) -> None:
+    """Persist UI settings atomically without crashing on read-only paths."""
+    path = get_settings_path()
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+
+
 def publish_to_android_downloads(local_path: Path) -> str | None:
     """Copy exported file into public Android Downloads via MediaStore (API 29+) and return content:// URI."""
     if not is_android() or not local_path.exists():
@@ -135,7 +201,12 @@ def publish_to_android_downloads(local_path: Path) -> str | None:
             return None
         resolver = act.getContentResolver()
 
-        mime = "application/gzip" if local_path.name.endswith(".gz") else "application/json"
+        if local_path.name.endswith(".gz"):
+            mime = "application/gzip"
+        elif local_path.name.endswith(".zst"):
+            mime = "application/zstd"
+        else:
+            mime = "application/json"
         values = ContentValues()
         values.put(MediaColumns.DISPLAY_NAME, local_path.name)
         values.put(MediaColumns.MIME_TYPE, mime)
@@ -231,12 +302,20 @@ def open_android_document_picker(
                 try:
                     act = PythonActivity.mActivity
                     resolver = act.getContentResolver()
-                    name = _query_display_name(resolver, uri)
+                    raw_name = _query_display_name(resolver, uri).replace("\\", "/").split("/")[-1].strip()
+                    name = raw_name.lstrip(".") or f"picked_{int(os.getpid())}"
                     if not name.lower().endswith((".dem", ".bz2", ".zst")):
                         name = f"{name}.dem"
                     cache_dir.mkdir(parents=True, exist_ok=True)
                     dest = cache_dir / name
-                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    if dest.exists():
+                        stem = dest.stem
+                        sfx = dest.suffix
+                        idx = 1
+                        while (cache_dir / f"{stem}_{idx}{sfx}").exists():
+                            idx += 1
+                        dest = cache_dir / f"{stem}_{idx}{sfx}"
+                    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
                     in_stream = resolver.openInputStream(uri)
                     if in_stream is None:
                         raise OSError("Не удалось открыть выбранный файл через Android ContentResolver.")
@@ -295,7 +374,14 @@ def open_android_document_picker(
         intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
         intent.setType("*/*")
-        PythonActivity.mActivity.startActivityForResult(intent, REQUEST_CODE)
+        try:
+            PythonActivity.mActivity.startActivityForResult(intent, REQUEST_CODE)
+        except Exception:
+            try:
+                activity.unbind(on_activity_result=_on_result)
+            except Exception:
+                pass
+            raise
         return True
     except Exception:
         return False
@@ -536,10 +622,13 @@ def _install_bz2_shim_if_needed() -> None:
 
     def _decompress_bytes(data: bytes | bytearray | memoryview) -> bytes:
         dec = _BZ2Decompressor()
-        out = dec.decompress(data)
-        if not dec.eof:
-            raise EOFError("Compressed bzip2 stream ended before EOF")
-        return out
+        try:
+            out = dec.decompress(data)
+            if not dec.eof:
+                raise EOFError("Compressed bzip2 stream ended before EOF")
+            return out
+        finally:
+            dec._finish()
 
     shim = types.ModuleType("bz2")
     shim.BZ2Decompressor = _BZ2Decompressor  # type: ignore[attr-defined]
