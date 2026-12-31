@@ -20,6 +20,9 @@ from dota_json.parser_engine import ExportOptions, ExportSummary
 from dota_json.pipeline import process_replay
 from dota_json.presets import PRESET_DESCRIPTIONS, build_ai_coaching_prompt, build_preset_options
 
+_UI_FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+_MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+
 _BG = "#0e1116"
 _CARD = "#161b22"
 _INPUT_BG = "#0b0e13"
@@ -71,18 +74,26 @@ class DotaReplayApp:
         self._applying_preset: bool = False
         self._preset_btns: dict[str, tk.Button] = {}
         self._cl_child_checks: list[tk.Checkbutton] = []
+        self._in_tray: bool = False
+        self._quitting: bool = False
+        self._tray_icon: object = None
+        self._tk_icon_photo: object = None
 
         self._init_vars()
         self._configure_styles()
+        self._apply_window_icon()
         self._build_ui()
         self._apply_preset_minmax()
         self._load_persisted_prefs()
         self._refresh_cache_label()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
+        self.root.bind("<Unmap>", self._on_window_unmap)
         self.root.after(100, self._poll_events)
 
     def _init_vars(self) -> None:
         self.input_var = tk.StringVar()
         self.out_dir_var = tk.StringVar(value=str(DEFAULT_DOWNLOADS_DIR))
+        self.var_minimize_to_tray = tk.BooleanVar(value=False)
 
         # Section 1: Compression & sampling
         self.var_optimize = tk.BooleanVar(value=False)
@@ -189,7 +200,7 @@ class DotaReplayApp:
             background=_BTN_SEC,
             foreground=_MUTED,
             padding=(12, 6),
-            font=("Segoe UI", 9, "bold"),
+            font=(_UI_FONT, 9, "bold"),
         )
         style.map(
             "Dota.TNotebook.Tab",
@@ -219,20 +230,41 @@ class DotaReplayApp:
         # Header
         header = tk.Frame(outer, bg=_BG)
         header.pack(fill="x", pady=(0, 10))
+        header_left = tk.Frame(header, bg=_BG)
+        header_left.pack(side="left", fill="x", expand=True)
         tk.Label(
-            header,
+            header_left,
             text=f"Dota 2 Replay → Detailed JSON v{__version__}",
-            font=("Segoe UI", 17, "bold"),
+            font=(_UI_FONT, 17, "bold"),
             fg=_FG,
             bg=_BG,
         ).pack(anchor="w")
         tk.Label(
-            header,
+            header_left,
             text="Введите ID матча (или несколько через запятую) — приложение скачает реплеи и сохранит JSON",
-            font=("Segoe UI", 9),
+            font=(_UI_FONT, 9),
             fg=_MUTED,
             bg=_BG,
         ).pack(anchor="w", pady=(2, 0))
+
+        header_right = tk.Frame(header, bg=_BG)
+        header_right.pack(side="right", anchor="ne")
+        self.tray_btn = self._make_button(
+            header_right, "Свернуть в трей", self._hide_to_tray, bg=_BTN_SEC, padx=10, pady=4
+        )
+        self.tray_btn.pack(anchor="e")
+        tk.Checkbutton(
+            header_right,
+            text="Сворачивать в трей",
+            variable=self.var_minimize_to_tray,
+            command=lambda: self._save_persisted_prefs(),
+            bg=_BG,
+            fg=_MUTED,
+            selectcolor=_INPUT_BG,
+            activebackground=_BG,
+            activeforeground=_FG,
+            font=(_UI_FONT, 8),
+        ).pack(anchor="e", pady=(2, 0))
 
         # Input card
         input_card = tk.Frame(
@@ -397,7 +429,7 @@ class DotaReplayApp:
             bg=_INPUT_BG,
             fg=_FG,
             insertbackground=_FG,
-            font=("Consolas", 9),
+            font=(_MONO_FONT, 9),
             relief="flat",
             highlightbackground=_BORDER,
             highlightthickness=1,
@@ -783,11 +815,14 @@ class DotaReplayApp:
             self.out_dir_var.set(saved_out.strip())
         if isinstance(prefs.get("delete_dem"), bool):
             self.var_delete_dem.set(bool(prefs["delete_dem"]))
+        if isinstance(prefs.get("minimize_to_tray"), bool):
+            self.var_minimize_to_tray.set(bool(prefs["minimize_to_tray"]))
 
     def _save_persisted_prefs(self, extra_match: str = "") -> None:
         prefs = load_user_settings()
         prefs["last_out_dir"] = self.out_dir_var.get().strip() or str(DEFAULT_DOWNLOADS_DIR)
         prefs["delete_dem"] = bool(self.var_delete_dem.get())
+        prefs["minimize_to_tray"] = bool(self.var_minimize_to_tray.get())
         if extra_match:
             recent = [str(x) for x in prefs.get("recent_matches", []) if isinstance(x, str)]
             if extra_match in recent:
@@ -795,6 +830,111 @@ class DotaReplayApp:
             recent.insert(0, extra_match)
             prefs["recent_matches"] = recent[:10]
         save_user_settings(prefs)
+
+    @staticmethod
+    def _create_tray_image():
+        from PIL import Image, ImageDraw  # type: ignore
+
+        img = Image.new("RGBA", (64, 64), (14, 17, 22, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([4, 4, 60, 60], radius=12, fill=(214, 64, 46, 255))
+        draw.polygon([(16, 18), (26, 18), (48, 46), (38, 46)], fill=(255, 240, 232, 255))
+        draw.rectangle([16, 38, 25, 47], fill=(255, 240, 232, 255))
+        draw.rectangle([39, 17, 48, 26], fill=(255, 240, 232, 255))
+        return img
+
+    def _apply_window_icon(self) -> None:
+        try:
+            from PIL import ImageTk  # type: ignore
+
+            img = self._create_tray_image()
+            photo = ImageTk.PhotoImage(img)
+            self.root.iconphoto(True, photo)
+            self._tk_icon_photo = photo
+        except Exception:
+            pass
+
+    def _stop_tray_icon(self) -> None:
+        icon = self._tray_icon
+        self._tray_icon = None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+
+    def _hide_to_tray(self) -> None:
+        if self._in_tray or self._quitting:
+            return
+        try:
+            import pystray  # type: ignore
+
+            img = self._create_tray_image()
+        except Exception:
+            self.root.iconify()
+            self._append_log("Модуль системного трея недоступен — окно свёрнуто в панель задач.")
+            return
+
+        self._stop_tray_icon()
+        self._in_tray = True
+        self.root.withdraw()
+
+        def _on_open(_icon: object, _item: object) -> None:
+            self.root.after(0, self._restore_from_tray)
+
+        def _on_exit(_icon: object, _item: object) -> None:
+            self.root.after(0, self._quit_app)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть окно", _on_open, default=True),
+            pystray.MenuItem("Выход", _on_exit),
+        )
+        icon = pystray.Icon("DotaReplayJSON", img, f"Dota Replay JSON v{__version__}", menu)
+        self._tray_icon = icon
+        threading.Thread(target=icon.run, daemon=True).start()
+
+    def _restore_from_tray(self) -> None:
+        self._in_tray = False
+        self._stop_tray_icon()
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _notify_tray(self, text: str) -> None:
+        if self._in_tray and self._tray_icon is not None:
+            try:
+                self._tray_icon.notify(text, "Dota 2 Replay → JSON")  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def _on_window_unmap(self, _event: object = None) -> None:
+        if self._in_tray or self._quitting:
+            return
+        try:
+            if self.var_minimize_to_tray.get() and self.root.state() == "iconic":
+                self.root.after(10, self._hide_to_tray)
+        except tk.TclError:
+            pass
+
+    def _on_close_window(self) -> None:
+        if self.var_minimize_to_tray.get() and not self._quitting:
+            self._hide_to_tray()
+            return
+        self._quit_app()
+
+    def _quit_app(self) -> None:
+        self._quitting = True
+        self._in_tray = False
+        self._cancel_event.set()
+        self._stop_tray_icon()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def _apply_export_options_to_vars(self, opts: ExportOptions) -> None:
         self._applying_preset = True
@@ -1355,6 +1495,7 @@ class DotaReplayApp:
                 self.show_file_btn.pack(side="right", padx=(6, 0))
                 self.ai_prompt_btn.pack(side="right", padx=(6, 0))
                 self.ai_hero_combo.pack(side="right")
+                self._notify_tray(f"Готово: {info}")
 
             elif kind == "cancelled":
                 self.progressbar.stop()
@@ -1369,6 +1510,9 @@ class DotaReplayApp:
                 self._set_busy_controls(False)
                 self.status_var.set("Ошибка.")
                 self._append_log(f"ОШИБКА: {payload}")
+                self._notify_tray(f"Ошибка разбора: {payload}")
+                if self._in_tray:
+                    self._restore_from_tray()
                 messagebox.showerror("Ошибка", str(payload))
 
             elif kind == "dict_done":

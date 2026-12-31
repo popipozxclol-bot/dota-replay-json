@@ -7,15 +7,28 @@ import os
 import tempfile
 import tkinter as tk
 import unittest
+from dataclasses import asdict, fields
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import app as cli_app
 import dota_json
-from dota_json import adaptive, analytics, compact_v2, dict_updater, fetcher, mobile_compat, presets, slimmer
+from dota_json import (
+    adaptive,
+    analytics,
+    android_bg_service,
+    compact_v2,
+    dict_updater,
+    fetcher,
+    mobile_compat,
+    mobile_gui,
+    presets,
+    slimmer,
+)
 from dota_json.decoder import decode_compact_v2
 from dota_json.gui import DotaReplayApp
+from dota_json.parser_engine import ExportOptions, ExportSummary
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SAMPLE_9165565247 = ROOT_DIR / "samples" / "9165565247.json"
@@ -23,7 +36,7 @@ SAMPLE_9165565247 = ROOT_DIR / "samples" / "9165565247.json"
 
 class TestPresetsCliGuiParity(unittest.TestCase):
     def test_version_and_cli_defaults_match_minmax(self) -> None:
-        self.assertEqual(dota_json.__version__, "1.1a")
+        self.assertEqual(dota_json.__version__, "1.1b")
         parser = cli_app._build_arg_parser()
         args = parser.parse_args(["9125338298"])
         self.assertEqual(args.target, ["9125338298"])
@@ -44,6 +57,9 @@ class TestPresetsCliGuiParity(unittest.TestCase):
             root.withdraw()
             gui = DotaReplayApp(root)
             self.assertEqual(gui._build_export_options(), presets.build_preset_options("minmax"))
+            self.assertFalse(gui.var_minimize_to_tray.get())
+            img = gui._create_tray_image()
+            self.assertEqual(img.size, (64, 64))
         finally:
             root.destroy()
 
@@ -263,6 +279,88 @@ class TestAnalyticsAdaptiveSlimmerAndDecoder(unittest.TestCase):
         self.assertEqual(decoded["match_id"], 9165565247)
         self.assertEqual(len(decoded["players"]), 10)
         self.assertTrue(all(not str(p["hero_name"]).isdigit() for p in decoded["players"]))
+
+
+class TestMobileSettingsAndBackgroundService(unittest.TestCase):
+    def test_mobile_option_groups_cover_all_export_options(self) -> None:
+        grouped = {key for _tab, items in mobile_gui._OPTION_GROUPS for key, _cap in items}
+        dedicated_radio_keys = {"adaptive_timeseries", "sample_interval_s", "compress_format"}
+        all_fields = {f.name for f in fields(ExportOptions)}
+        self.assertEqual(grouped | dedicated_radio_keys, all_fields)
+
+        base = presets.build_preset_options("minmax")
+        self.assertEqual(mobile_gui.count_option_diffs(base, base), 0)
+        mod = presets.build_preset_options("minmax", pretty=True, drop_economy_arrays=True)
+        self.assertEqual(mobile_gui.count_option_diffs(mod, base), 2)
+
+    def test_android_bg_service_job_execution_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            cache_dir = root / "cache"
+            status_path = cache_dir / "bg_job_status.json"
+            cancel_path = cache_dir / "bg_job_cancel.flag"
+            job_path = cache_dir / "bg_job.json"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out_file = out_dir / "9165565247.json"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file.write_text("{}", encoding="utf-8")
+
+            fake_summary = ExportSummary(
+                match_id=9165565247,
+                output_path=out_file,
+                file_size_bytes=2048,
+                duration_s=1200,
+                radiant_win=True,
+                radiant_score=20,
+                dire_score=10,
+                radiant_team="Radiant",
+                dire_team="Dire",
+                parse_seconds=1.2,
+                total_seconds=2.5,
+                combat_log_count=10,
+                fights_count=3,
+                players_summary=[],
+            )
+
+            job_spec = {
+                "job_id": "job1",
+                "raw_input": "9165565247",
+                "output_dir": str(out_dir),
+                "cache_dir": str(cache_dir),
+                "status_path": str(status_path),
+                "cancel_path": str(cancel_path),
+                "delete_dem": False,
+                "options": asdict(presets.build_preset_options("minmax")),
+            }
+            job_path.write_text(json.dumps(job_spec), encoding="utf-8")
+
+            def _fake_process(*_a, on_progress=None, **_k):
+                if on_progress:
+                    on_progress("parse", 0.5, "Halfway")
+                return fake_summary
+
+            with (
+                patch("dota_json.android_bg_service.process_replay", side_effect=_fake_process),
+                patch("dota_json.android_bg_service.publish_to_android_downloads", return_value=None),
+            ):
+                rc = android_bg_service.run_background_job_file(job_path)
+            self.assertEqual(rc, 0)
+            st = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(st["state"], "done")
+            restored = android_bg_service.summary_from_dict(st["summary"])
+            self.assertEqual(restored.match_id, 9165565247)
+            self.assertEqual(restored.output_path, out_file)
+
+            cancel_path.write_text("1", encoding="utf-8")
+            with patch(
+                "dota_json.android_bg_service.process_replay",
+                side_effect=fetcher.CancelledError("отмена"),
+            ):
+                rc_cancel = android_bg_service.run_background_job_file(job_path)
+            self.assertEqual(rc_cancel, 2)
+            st2 = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(st2["state"], "cancelled")
 
 
 if __name__ == "__main__":

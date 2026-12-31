@@ -21,6 +21,11 @@ if (-not (Test-Path $py)) {
     --hidden-import tkinter.ttk `
     --hidden-import tkinter.filedialog `
     --hidden-import tkinter.messagebox `
+    --hidden-import PIL.Image `
+    --hidden-import PIL.ImageDraw `
+    --hidden-import PIL.ImageTk `
+    --hidden-import pystray `
+    --hidden-import pystray._win32 `
     --exclude-module kivy `
     app.py
 

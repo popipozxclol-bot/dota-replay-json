@@ -92,6 +92,28 @@ open(p, "w", encoding="utf-8").write(txt)
 PY
 fi
 
+# Ensure Android 14+ (targetSdkVersion 34) <service> declares foregroundServiceType="dataSync"
+MANIFEST_TMPL="$P4A_DIR/pythonforandroid/bootstraps/sdl2/build/templates/AndroidManifest.tmpl.xml"
+if [ -f "$MANIFEST_TMPL" ]; then
+  python3 - "$MANIFEST_TMPL" <<'PY'
+import re, sys
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read()
+if "foregroundServiceType" not in txt:
+    new_txt, count = re.subn(
+        r"<service\b([^>]*\bService\b[^>]*)>",
+        r'<service\1 android:foregroundServiceType="dataSync" android:exported="false">',
+        txt,
+        flags=re.DOTALL,
+    )
+    if count:
+        open(p, "w", encoding="utf-8").write(new_txt)
+        print(f"Patched {count} <service> tag(s) in {p} with foregroundServiceType=dataSync")
+    else:
+        print(f"WARNING: No <service> tag matched in {p}")
+PY
+fi
+
 # Pin pure-Python-only versions for pip deps that recently added Android/manylinux wheels
 cat > "$BUILD_DIR/p4a-constraints.txt" <<'EOF'
 charset-normalizer==3.4.4

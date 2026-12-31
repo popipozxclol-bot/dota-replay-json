@@ -423,7 +423,18 @@ def main(argv: list[str] | None = None) -> int:
         from dota_json.gui import launch_gui
 
         _detach_windows_console_for_gui()
-        launch_gui(initial_input=targets[0] if targets else "")
+        try:
+            launch_gui(initial_input=targets[0] if targets else "")
+        except Exception as exc:
+            if os.name != "nt" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                print(
+                    "Графическая среда недоступна (нет DISPLAY/WAYLAND_DISPLAY). "
+                    "Запустите парсер через CLI, например: dota-replay-json <MATCH_ID>",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Не удалось запустить GUI: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     opts = _build_cli_export_options(args)
