@@ -92,38 +92,10 @@ open(p, "w", encoding="utf-8").write(txt)
 PY
 fi
 
-# Ensure Android 14+ (targetSdkVersion 34) <service> declares foregroundServiceType="dataSync"
+# Ensure clean dists/bootstrap/venv when buildozer.spec services change
 rm -rf "$BUILD_DIR"/.buildozer/android/platform/build-*/dists \
   "$BUILD_DIR"/.buildozer/android/platform/build-*/build/venv \
   "$BUILD_DIR"/.buildozer/android/platform/build-*/build/bootstrap_builds
-python3 - "$P4A_DIR" <<'PY'
-from pathlib import Path
-import re, sys
-
-p4a_dir = Path(sys.argv[1])
-templates = sorted(p4a_dir.rglob("AndroidManifest.tmpl.xml"))
-total_patched = 0
-for tmpl in templates:
-    txt = tmpl.read_text(encoding="utf-8")
-    if "<service" not in txt:
-        continue
-    new_txt, count = re.subn(
-        r"<service\b(?![^>]*foregroundServiceType)",
-        '<service android:foregroundServiceType="dataSync"',
-        txt,
-    )
-    if count:
-        tmpl.write_text(new_txt, encoding="utf-8")
-        total_patched += count
-        print(f"Patched {count} <service> tag(s) in {tmpl} with foregroundServiceType=dataSync")
-    elif "foregroundServiceType" in txt:
-        total_patched += 1
-        print(f"Verified foregroundServiceType already present in {tmpl}")
-
-if total_patched == 0:
-    print(f"ERROR: No <service> tag found in any AndroidManifest.tmpl.xml under {p4a_dir}", file=sys.stderr)
-    sys.exit(1)
-PY
 
 # Pin pure-Python-only versions for pip deps that recently added Android/manylinux wheels
 cat > "$BUILD_DIR/p4a-constraints.txt" <<'EOF'
@@ -138,25 +110,25 @@ buildozer -v android debug
 
 python3 - "$BUILD_DIR" <<'PY'
 from pathlib import Path
-import struct, sys, zipfile
+import sys, zipfile
 
 bdir = Path(sys.argv[1])
 manifests = list(bdir.glob(".buildozer/android/platform/build-*/dists/*/src/main/AndroidManifest.xml"))
 assert manifests, "Rendered AndroidManifest.xml not found!"
 for m in manifests:
     mtxt = m.read_text(encoding="utf-8")
-    print(f"Checking {m}: ServiceReplaybg={'ServiceReplaybg' in mtxt}, foregroundServiceType={'foregroundServiceType' in mtxt}")
-    if "ServiceReplaybg" not in mtxt or "foregroundServiceType" not in mtxt:
+    has_srv = "ServiceReplaybg" in mtxt
+    has_fg = 'android:foregroundServiceType="dataSync"' in mtxt
+    print(f"Checking {m}: ServiceReplaybg={has_srv}, foregroundServiceType=dataSync={has_fg}")
+    if not (has_srv and has_fg):
         sys.exit(f"Missing service attributes in {m}")
 
 apks = list((bdir / "bin").glob("*.apk"))
 assert apks, "Built APK not found!"
 with zipfile.ZipFile(apks[0]) as zf:
     man = zf.read("AndroidManifest.xml")
-has_attr = ("foregroundServiceType".encode("utf-16le") in man) or (struct.pack("<I", 0x01010599) in man)
-if not has_attr:
-    sys.exit(f"Built APK {apks[0].name} missing foregroundServiceType in binary AndroidManifest.xml!")
-print(f"Verified binary AndroidManifest.xml in {apks[0].name}")
+assert "ServiceReplaybg".encode("utf-16le") in man, "ServiceReplaybg missing in binary AndroidManifest.xml"
+print(f"Verified AndroidManifest.xml and binary APK: {apks[0].name}")
 PY
 
 echo "[5/5] Copying APK to $ROOT_DIR/bin/..."
