@@ -93,7 +93,7 @@ PY
 fi
 
 # Ensure Android 14+ (targetSdkVersion 34) <service> declares foregroundServiceType="dataSync"
-rm -rf "$BUILD_DIR"/.buildozer/android/platform/build-*/dists
+rm -rf "$BUILD_DIR"/.buildozer/android/platform/build-*/dists "$BUILD_DIR"/.buildozer/android/platform/build-*/build/venv
 python3 - "$P4A_DIR" <<'PY'
 from pathlib import Path
 import re, sys
